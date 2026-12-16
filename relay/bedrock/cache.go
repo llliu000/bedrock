@@ -179,12 +179,35 @@ func (r *Response) InputHeaders(h http.Header) {
 	}
 }
 
-// ClientUsage is applied only after validation, never to the adaptor's
-// settlement object. Keep the measured input total and prefer native counts.
+// Claude reports cache writes both as an aggregate and by TTL. The two
+// representations describe the same tokens.
+func cacheWrites(usage ojson.Result) int64 {
+	if n := usage.Get("cache_creation_input_tokens").Int(); n > 0 {
+		return n
+	}
+	return usage.Get("cache_creation.ephemeral_5m_input_tokens").Int() + usage.Get("cache_creation.ephemeral_1h_input_tokens").Int()
+}
+
+func mergeCachedInput(fields object, total int64) {
+	fields["input_tokens"] = total
+	fields["cache_read_input_tokens"] = 0
+	fields["cache_creation_input_tokens"] = 0
+	if ttl, ok := fields["cache_creation"].(object); ok {
+		ttl["ephemeral_5m_input_tokens"] = 0
+		ttl["ephemeral_1h_input_tokens"] = 0
+	}
+	delete(fields, "cache_source")
+}
+
+// ClientUsage only adapts the validated wire response. The adaptor and
+// diagnostics keep the provider's actual cache breakdown for settlement.
 func (r *Response) ClientUsage(event string, data []byte) []byte {
+	if r.rules == nil || (event != "" && event != "message_start" && event != "message_delta") {
+		return data
+	}
 	p := r.cache
-	if p == nil || p.read+p.written == 0 || r.read+r.written != 0 || r.iterations != nil ||
-		(event != "" && event != "message_start" && event != "message_delta") {
+	noCache := r.rules.breakpoints == 0
+	if !noCache && (p == nil || p.read+p.written == 0 || r.read+r.written != 0 || r.iterations != nil) {
 		return data
 	}
 	path := "usage"
@@ -192,23 +215,53 @@ func (r *Response) ClientUsage(event string, data []byte) []byte {
 		path = "message.usage"
 	}
 	usage := ojson.GetBytesNoCopy(data, path)
-	if !usage.Get("input_tokens").Exists() || usage.Get("iterations").Exists() || usage.Get("cache_creation").Exists() {
-		return data
-	}
-	n := int(usage.Get("input_tokens").Int())
-	if n <= 0 {
-		return data
-	}
-	read := min(n, p.read)
-	written := min(n-read, p.written)
 	var fields object
-	if common.UnmarshalJsonStr(usage.Raw, &fields) != nil {
-		return data
+	if noCache {
+		// Deltas are cumulative and may omit counters already received
+		// at message_start. Leave an output-only delta untouched.
+		iterations := usage.Get("iterations").Array()
+		if r.read+r.written == 0 && len(iterations) == 0 {
+			return data
+		}
+		if common.UnmarshalJsonStr(usage.Raw, &fields) != nil {
+			return data
+		}
+		merge := r.read+r.written > 0 && (fields["input_tokens"] != nil || fields["cache_read_input_tokens"] != nil ||
+			fields["cache_creation_input_tokens"] != nil || fields["cache_creation"] != nil)
+		if merge {
+			mergeCachedInput(fields, r.input+r.read+r.written)
+		}
+		// Iterations have independent counts. Never add them again to
+		// the top-level usage or change the adaptor's compaction totals.
+		parts, _ := fields["iterations"].([]any)
+		if len(parts) != len(iterations) {
+			return data
+		}
+		for i, part := range iterations {
+			cached := part.Get("cache_read_input_tokens").Int() + cacheWrites(part)
+			if item, ok := parts[i].(object); ok && cached > 0 {
+				mergeCachedInput(item, part.Get("input_tokens").Int()+cached)
+				merge = true
+			}
+		}
+		if !merge {
+			return data
+		}
+	} else {
+		n := int(usage.Get("input_tokens").Int())
+		if n <= 0 || usage.Get("iterations").Exists() || usage.Get("cache_creation").Exists() {
+			return data
+		}
+		if common.UnmarshalJsonStr(usage.Raw, &fields) != nil {
+			return data
+		}
+		read := min(n, p.read)
+		written := min(n-read, p.written)
+		fields["input_tokens"] = n - read - written
+		fields["cache_read_input_tokens"] = read
+		fields["cache_creation_input_tokens"] = written
+		fields["cache_source"] = "local_prefix_estimate"
 	}
-	fields["input_tokens"] = n - read - written
-	fields["cache_read_input_tokens"] = read
-	fields["cache_creation_input_tokens"] = written
-	fields["cache_source"] = "local_prefix_estimate"
 	encoded, err := common.Marshal(fields)
 	if err != nil || usage.Index <= 0 || usage.Index+len(usage.Raw) > len(data) {
 		return data

@@ -381,8 +381,8 @@ func (r *Response) usage(obj ojson.Result, inputRequired bool) error {
 	if v := obj.Get("cache_read_input_tokens"); v.Exists() {
 		r.read = v.Int()
 	}
-	if v := obj.Get("cache_creation_input_tokens"); v.Exists() {
-		r.written = v.Int()
+	if obj.Get("cache_creation_input_tokens").Exists() || obj.Get("cache_creation").IsObject() {
+		r.written = cacheWrites(obj)
 	}
 	iterations := obj.Get("iterations")
 	if !iterations.Exists() {

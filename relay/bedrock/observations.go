@@ -120,6 +120,9 @@ func (r *Response) Diagnostics() map[string]any { return r.report }
 // These measurements precede client-side cache splitting. The first
 // event can arrive before text and before the final usage is known.
 func (r *Response) MessageHeaders(h http.Header) {
+	if r.rules != nil && r.rules.breakpoints == 0 && r.read+r.written > 0 {
+		h.Set("X-New-API-Prompt-Cache", "upstream-only")
+	}
 	if !r.start.IsZero() && !r.firstEvent.IsZero() {
 		h.Set("X-New-API-First-Event-Ms", strconv.FormatInt(r.firstEvent.Sub(r.start).Milliseconds(), 10))
 	}

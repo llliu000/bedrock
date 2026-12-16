@@ -732,6 +732,96 @@ func TestLocalBedrockPrefixCache(t *testing.T) {
 	assert.Equal(t, "partial", next.LocalCacheStatus())
 }
 
+func TestBedrockUnrequestedCache(t *testing.T) {
+	const body = `{"model":"claude-opus-4-8","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"hello"%s}]}]%s}`
+	const control = `,"cache_control":{"type":"ephemeral"}`
+	for _, tc := range []struct {
+		name, block, top       string
+		read, write, wantInput int
+	}{
+		{"first write", "", "", 0, 13471, 13474},
+		{"subsequent read and write", "", "", 11120, 1101, 12224},
+		{"explicit breakpoint", control, "", 11120, 1101, 3},
+		{"automatic breakpoint", "", control, 11120, 1101, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, check, req := localMessages(t, fmt.Sprintf(body, tc.block, tc.top), "")
+			require.NoError(t, check.CachePrefixes())
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, req.Model)
+			info := relaycommon.GenRelayInfoClaude(c, req)
+			info.InitChannelMeta(c)
+			raw := fmt.Appendf(nil, `{"id":"msg_1","model":"claude-opus-4-8","type":"message","role":"assistant","content":[],"stop_reason":"max_tokens","usage":{"input_tokens":3,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"cache_creation":{"ephemeral_5m_input_tokens":%d,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard"}}`, tc.read, tc.write, tc.write)
+			state := &claude.ClaudeResponseInfo{}
+			require.Nil(t, claude.HandleClaudeResponseData(c, info, state, nil, raw))
+			require.NoError(t, check.Finish(state.Usage))
+			assert.Equal(t, 3, state.Usage.PromptTokens)
+			assert.Equal(t, tc.read, state.Usage.PromptTokensDetails.CachedTokens)
+			assert.Equal(t, tc.write, state.Usage.PromptTokensDetails.CachedCreationTokens)
+			assert.Equal(t, tc.write, state.Usage.ClaudeCacheCreation5mTokens)
+			assert.EqualValues(t, tc.read, check.Diagnostics()["cache_read_input_tokens"])
+			assert.EqualValues(t, tc.write, check.Diagnostics()["cache_creation_input_tokens"])
+			wire := ojson.Parse(w.Body.String()).Get("usage")
+			assert.EqualValues(t, tc.wantInput, wire.Get("input_tokens").Int())
+			if tc.block != "" || tc.top != "" {
+				assert.JSONEq(t, string(raw), w.Body.String())
+				return
+			}
+			assert.Empty(t, check.LocalCacheStatus())
+			assert.Equal(t, "upstream-only", w.Header().Get("X-New-API-Prompt-Cache"))
+			assert.Equal(t, "0", wire.Get("cache_read_input_tokens").Raw)
+			assert.Equal(t, "0", wire.Get("cache_creation_input_tokens").Raw)
+			assert.Equal(t, "0", wire.Get("cache_creation.ephemeral_5m_input_tokens").Raw)
+			assert.Equal(t, "16", wire.Get("output_tokens").Raw)
+			assert.Equal(t, "standard", wire.Get("service_tier").Str)
+		})
+	}
+}
+
+func TestBedrockNoImplicitCacheControl(t *testing.T) {
+	prompt := strings.Repeat("unchanged prefix ", 1024)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var sent map[string]any
+		assert.NoError(t, common.DecodeJson(req.Body, &sent))
+		raw, err := common.Marshal(sent)
+		assert.NoError(t, err)
+		assert.Equal(t, prompt, ojson.ParseBytes(raw).Get("messages.0.content.0.text").Str)
+		assert.NotContains(t, string(raw), `"cache_control"`)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"invalid input length"}}`))
+	}))
+	defer upstream.Close()
+	for range 2 {
+		c, _ := messages(t, fmt.Sprintf(`{"model":"claude-opus-4-8","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":%q}]}]}`, prompt), true)
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "claude-opus-4-8")
+		request, err := helper.GetAndValidateClaudeRequest(c)
+		require.NoError(t, err)
+		apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, request))
+		require.ErrorContains(t, apiErr, "invalid input length")
+	}
+}
+
+func TestBedrockUnrequestedCacheStream(t *testing.T) {
+	_, _, check, req := localMessages(t, `{"model":"claude-opus-4-8","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hello"}]}`, "")
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	start, err := check.StreamEvent("message_start", []byte(`{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-4-8","type":"message","role":"assistant","content":[],"usage":{"input_tokens":3,"cache_read_input_tokens":11120,"cache_creation_input_tokens":1101,"cache_creation":{"ephemeral_1h_input_tokens":1101},"output_tokens":0}}}`))
+	require.NoError(t, err)
+	wire := ojson.ParseBytes(start).Get("message.usage")
+	assert.Equal(t, "12224", wire.Get("input_tokens").Raw)
+	assert.Equal(t, "0", wire.Get("cache_creation.ephemeral_1h_input_tokens").Raw)
+	assert.Equal(t, "0", wire.Get("cache_read_input_tokens").Raw)
+	delta, err := check.StreamEvent("message_delta", []byte(`{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"input_tokens":4,"output_tokens":16}}`))
+	require.NoError(t, err)
+	assert.Equal(t, "12225", ojson.ParseBytes(delta).Get("usage.input_tokens").Raw)
+	_, err = check.StreamEvent("message_stop", []byte(`{"type":"message_stop"}`))
+	require.NoError(t, err)
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	assert.EqualValues(t, 12225, check.Diagnostics()["input_tokens_with_cache"])
+}
+
 func TestBedrockResponseValidation(t *testing.T) {
 	const msg = `{"type":"message","id":"msg_1","role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":0,"cache_read_input_tokens":42,"output_tokens":3}}`
 	for _, tc := range []struct{ name, body, wantError string }{
@@ -774,6 +864,17 @@ func TestBedrockCompactionUsage(t *testing.T) {
 		check := bedrock.Begin(c, "claude-opus-5-5", false)
 		require.ErrorContains(t, check.Check("", []byte(strings.Replace(msg, "123", bad, 1))), "iteration")
 	}
+
+	c, w, check, _ = localMessages(t, `{"model":"claude-opus-5-5","max_tokens":128,"messages":[{"role":"user","content":"hello"}],"compaction":{"type":"summarize"}}`, "compact-2026-09-04")
+	service.IOCopyBytesGracefully(c, nil, []byte(msg))
+	usage = &dto.Usage{}
+	require.NoError(t, check.Finish(usage))
+	wire := ojson.Parse(w.Body.String()).Get("usage")
+	assert.Equal(t, "0", wire.Get("input_tokens").Raw)
+	assert.Equal(t, "143", wire.Get("iterations.0.input_tokens").Raw)
+	assert.Equal(t, "0", wire.Get("iterations.0.cache_read_input_tokens").Raw)
+	assert.Equal(t, 123, usage.PromptTokens)
+	assert.Equal(t, 20, usage.PromptTokensDetails.CachedTokens)
 }
 
 func TestBedrockStream(t *testing.T) {
