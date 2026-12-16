@@ -33,7 +33,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	validate := info.ChannelSetting.BedrockClaudeValidation && c.Request.URL.Path == "/v1/messages"
 	if validate {
-		if err := bedrock.ValidateRequest(c, claudeReq); err != nil {
+		if err := bedrock.ValidateRequest(c, claudeReq, requestplugin.PDFPages); err != nil {
 			return types.WithClaudeError(types.ClaudeError{Type: "invalid_request_error", Message: err.Error()}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
 	}
@@ -62,7 +62,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	}
 	adaptor.Init(info)
 	if validate {
-		bedrock.Begin(c, info.UpstreamModelName, info.IsStream)
+		bedrock.Begin(c, info.UpstreamModelName, info.IsStream).Observe(info.UserId, info.ChannelId, info.StartTime)
 		defer bedrock.End(c)
 	}
 

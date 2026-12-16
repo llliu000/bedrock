@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/bedrock"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/samber/lo"
@@ -331,7 +332,7 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 	}
 	settings, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
 	if settings.BedrockClaudeValidation && c.Request.URL.Path == "/v1/messages" {
-		if err := bedrock.ValidateRequest(c, textRequest); err != nil {
+		if err := bedrock.ValidateRequest(c, textRequest, requestplugin.PDFPages); err != nil {
 			return nil, types.WithClaudeError(types.ClaudeError{Type: "invalid_request_error", Message: err.Error()}, 400, types.ErrOptionWithSkipRetry())
 		}
 	}

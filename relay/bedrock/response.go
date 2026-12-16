@@ -4,32 +4,48 @@ import (
 	"errors"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 // Response is scoped to one relay attempt. Validate the converted Messages
 // payload, so native Claude, AWS and translated streams obey the same rules.
 type Response struct {
+	observations
+	rules                   *requestRules
 	model                   string
 	stream                  bool
 	started, stopping, done bool
-	blocks                  map[int]string
-	signed                  map[int]bool
+	blocks                  map[int]*streamBlock
+	structuredText          strings.Builder
+	compactionSeen          bool
 	signatures              map[string]bool
 	next                    int
 	err                     error
 	iterations              *dto.ClaudeUsage
 }
 
+type streamBlock struct {
+	kind   string
+	signed bool
+	strict *jsonschema.Schema
+	input  strings.Builder
+}
+
 const responseKey = "bedrock.messages.response"
 
 func Begin(c *gin.Context, model string, stream bool) *Response {
+	value, _ := c.Get("bedrock.validated")
+	rules, _ := value.(*requestRules)
 	r := &Response{
+		rules: rules,
 		model: modelID(model), stream: stream,
-		blocks: make(map[int]string), signed: make(map[int]bool),
+		blocks:     make(map[int]*streamBlock),
 		signatures: make(map[string]bool),
 	}
 	c.Set(responseKey, r)
@@ -68,6 +84,9 @@ func (r *Response) Check(event string, data []byte) error {
 		r.err = r.message(obj)
 		r.done = r.err == nil
 	}
+	if r.err == nil {
+		r.observeEvent(event, obj)
+	}
 	return r.err
 }
 
@@ -79,19 +98,108 @@ func (r *Response) message(obj ojson.Result) error {
 		return errors.New("response model does not match the selected model")
 	}
 	for _, block := range obj.Get("content").Array() {
-		if block.Get("type").Str == "" {
-			return errors.New("missing response block type")
+		if _, err := r.block(block); err != nil {
+			return err
 		}
-		if block.Get("type").Str == "thinking" {
-			if err := r.signature(block.Get("signature").Str); err != nil {
-				return err
-			}
-		}
+		r.next++
 	}
-	if !r.stream && obj.Get("stop_reason").Str == "" {
-		return errors.New("missing stop_reason")
+	if !r.stream {
+		if err := r.stop(obj.Get("stop_reason").Str); err != nil {
+			return err
+		}
 	}
 	return r.usage(obj.Get("usage"), true)
+}
+
+func (r *Response) block(block ojson.Result) (*streamBlock, error) {
+	b := &streamBlock{kind: block.Get("type").Str}
+	switch b.kind {
+	case "text":
+		if block.Get("text").Type != ojson.String {
+			return nil, errors.New("invalid response text")
+		}
+		if r.rules != nil {
+			if r.rules.format != nil {
+				r.structuredText.WriteString(block.Get("text").Str)
+			}
+			if citations := block.Get("citations"); citations.IsArray() {
+				for _, citation := range citations.Array() {
+					if err := r.rules.citation(citation); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	case "thinking":
+		sig := block.Get("signature").Str
+		if !r.stream || sig != "" {
+			if err := r.signature(sig); err != nil {
+				return nil, err
+			}
+			b.signed = true
+		}
+	case "redacted_thinking":
+		if block.Get("data").Str == "" {
+			return nil, errors.New("missing redacted thinking data")
+		}
+	case "tool_use", "server_tool_use":
+		name := block.Get("name").Str
+		if name == "" || block.Get("id").Str == "" || !block.Get("input").IsObject() {
+			return nil, errors.New("invalid response tool use")
+		}
+		if r.rules != nil {
+			if b.kind == "server_tool_use" && (!r.rules.toolSearch || !strings.HasPrefix(name, "tool_search_tool_")) {
+				return nil, errors.New("unexpected server tool")
+			}
+			b.strict = r.rules.strict[name]
+			if b.strict != nil && !r.stream {
+				if err := validateValue(b.strict, block.Get("input").Raw); err != nil {
+					return nil, err
+				}
+			}
+		}
+	case "tool_search_tool_result":
+		if r.rules == nil || !r.rules.toolSearch || block.Get("tool_use_id").Str == "" {
+			return nil, errors.New("unexpected tool search result")
+		}
+	case "compaction":
+		r.compactionSeen = true
+		if r.rules != nil {
+			if !r.rules.compactEdit && !r.rules.explicitCompaction {
+				return nil, errors.New("unexpected compaction")
+			}
+			if r.rules.explicitCompaction && (block.Get("signature").Str == "" || block.Get("content").Str == "") {
+				return nil, errors.New("expected complete signed compaction block")
+			}
+		}
+	default:
+		return nil, errors.New("unsupported response block type")
+	}
+	return b, nil
+}
+
+func validateValue(schema *jsonschema.Schema, raw string) error {
+	var value any
+	if common.UnmarshalJsonStr(raw, &value) != nil || schema.Validate(value) != nil {
+		return errors.New("response does not match the requested JSON schema")
+	}
+	return nil
+}
+
+func (r *Response) stop(reason string) error {
+	if reason == "" {
+		return errors.New("missing stop_reason")
+	}
+	if r.rules == nil {
+		return nil
+	}
+	if r.rules.explicitCompaction && (reason != "compaction" || !r.compactionSeen || r.next != 1) {
+		return errors.New("expected a single signed compaction result")
+	}
+	if reason == "end_turn" && r.rules.format != nil {
+		return validateValue(r.rules.format, r.structuredText.String())
+	}
+	return nil
 }
 
 func (r *Response) signature(value string) error {
@@ -133,6 +241,9 @@ func (r *Response) event(event string, obj ojson.Result) error {
 		if len(r.blocks) != 0 || obj.Get("delta.stop_reason").Str == "" {
 			return errors.New("invalid message_delta")
 		}
+		if err := r.stop(obj.Get("delta.stop_reason").Str); err != nil {
+			return err
+		}
 		r.stopping = true
 		return r.usage(obj.Get("usage"), false)
 	}
@@ -141,38 +252,63 @@ func (r *Response) event(event string, obj ojson.Result) error {
 		return errors.New("invalid content block index")
 	}
 	if event == "content_block_start" {
-		kind := obj.Get("content_block.type").Str
-		if index != r.next || kind == "" {
+		if index != r.next {
 			return errors.New("invalid content_block_start")
 		}
-		r.blocks[index] = kind
+		block, err := r.block(obj.Get("content_block"))
+		if err != nil {
+			return err
+		}
+		r.blocks[index] = block
 		r.next++
 		return nil
 	}
-	kind, open := r.blocks[index]
+	block, open := r.blocks[index]
 	if !open {
 		return errors.New("content block is not open")
 	}
+	kind := block.kind
 	if event == "content_block_stop" {
-		if kind == "thinking" && !r.signed[index] {
+		if kind == "thinking" && !block.signed {
 			return errors.New("missing thinking signature")
 		}
-		delete(r.signed, index)
+		if block.strict != nil {
+			raw := block.input.String()
+			if raw == "" {
+				raw = "{}"
+			}
+			if err := validateValue(block.strict, raw); err != nil {
+				return err
+			}
+		}
 		delete(r.blocks, index)
 		return nil
 	}
 	if event != "content_block_delta" {
 		return errors.New("unexpected stream event")
 	}
+	if kind == "compaction" && r.rules != nil && r.rules.explicitCompaction {
+		return errors.New("explicit compaction cannot contain deltas")
+	}
 	switch obj.Get("delta.type").Str {
 	case "signature_delta":
 		if kind == "thinking" || kind == "compaction" {
-			r.signed[index] = true
+			block.signed = true
 			return r.signature(obj.Get("delta.signature").Str)
 		}
-	case "text_delta", "citations_delta":
-		if kind == "text" {
+	case "text_delta":
+		if kind == "text" && obj.Get("delta.text").Type == ojson.String {
+			if r.rules != nil && r.rules.format != nil {
+				r.structuredText.WriteString(obj.Get("delta.text").Str)
+				if r.structuredText.Len() > 8<<20 {
+					return errors.New("structured response exceeds validation limit")
+				}
+			}
 			return nil
+		}
+	case "citations_delta":
+		if kind == "text" && r.rules != nil {
+			return r.rules.citation(obj.Get("delta.citation"))
 		}
 	case "thinking_delta":
 		if kind == "thinking" {
@@ -180,6 +316,19 @@ func (r *Response) event(event string, obj ojson.Result) error {
 		}
 	case "input_json_delta":
 		if kind == "tool_use" || kind == "server_tool_use" {
+			part := obj.Get("delta.partial_json")
+			if part.Type != ojson.String {
+				return errors.New("tool input fragment must be a string")
+			}
+			r.fragments++
+			// A single fragment need not be valid JSON. Only strict tools
+			// promise schema-conforming input once the block closes.
+			if block.strict != nil {
+				block.input.WriteString(part.Str)
+				if block.input.Len() > 8<<20 {
+					return errors.New("tool input exceeds validation limit")
+				}
+			}
 			return nil
 		}
 	case "compaction_delta":
@@ -203,6 +352,15 @@ func (r *Response) usage(obj ojson.Result, inputRequired bool) error {
 	}
 	// When present, iterations is the full breakdown, not a delta to add to
 	// the top-level counts. Only use the final cumulative report.
+	if v := obj.Get("input_tokens"); v.Exists() {
+		r.input = v.Int()
+	}
+	if v := obj.Get("cache_read_input_tokens"); v.Exists() {
+		r.read = v.Int()
+	}
+	if v := obj.Get("cache_creation_input_tokens"); v.Exists() {
+		r.written = v.Int()
+	}
 	iterations := obj.Get("iterations")
 	if !iterations.Exists() {
 		return nil
@@ -254,6 +412,10 @@ func (r *Response) Finish(usage *dto.Usage) error {
 		return errors.New("incomplete Bedrock Messages response")
 	}
 	if u := r.iterations; u != nil {
+		if usage == nil {
+			return errors.New("missing compaction usage")
+		}
+		r.input, r.read, r.written = int64(u.InputTokens), int64(u.CacheReadInputTokens), int64(u.CacheCreationInputTokens)
 		usage.PromptTokens = u.InputTokens
 		usage.CompletionTokens = u.OutputTokens
 		usage.TotalTokens = u.InputTokens + u.OutputTokens
@@ -263,5 +425,6 @@ func (r *Response) Finish(usage *dto.Usage) error {
 		usage.ClaudeCacheCreation1hTokens = u.GetCacheCreation1hTokens()
 		usage.BillingUsage = dto.NewClaudeMessagesBillingUsage(u)
 	}
+	r.record()
 	return nil
 }

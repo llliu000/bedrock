@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/ojson"
 )
@@ -63,8 +65,17 @@ func (r *requestRules) content(body ojson.Result) error {
 		return errors.New("at least one tool must not be deferred")
 	}
 	if choice := body.Get("tool_choice"); choice.Exists() {
+		if err := fields(choice, "type name disable_parallel_tool_use"); err != nil {
+			return err
+		}
+		if v := choice.Get("disable_parallel_tool_use"); v.Exists() && v.Type != ojson.False && v.Type != ojson.True {
+			return errors.New("invalid disable_parallel_tool_use")
+		}
 		switch choice.Get("type").Str {
 		case "tool", "any":
+			if !active {
+				return errors.New("tool_choice requires available tools")
+			}
 			if mode := body.Get("thinking.type").Str; mode == "enabled" || mode == "adaptive" {
 				return errors.New("thinking does not support forced tool use")
 			}
@@ -83,6 +94,9 @@ func (r *requestRules) content(body ojson.Result) error {
 			return errors.New("invalid system prompt")
 		}
 		for _, block := range system.Array() {
+			if err := fields(block, "type text cache_control"); err != nil {
+				return err
+			}
 			if block.Get("type").Str != "text" || block.Get("text").Type != ojson.String {
 				return errors.New("expected system text")
 			}
@@ -104,10 +118,26 @@ func (r *requestRules) content(body ojson.Result) error {
 			if i == 0 || (!r.claude5() && r.model != "claude-opus-4-8") {
 				return errors.New("invalid mid-conversation system message")
 			}
+			prev := messages[i-1]
+			afterTool := prev.Get("role").Str == "assistant" && strings.HasSuffix(prev.Get("content.@reverse.0.type").Str, "_tool_result")
+			if prev.Get("role").Str != "user" && !afterTool || i+1 < len(messages) && messages[i+1].Get("role").Str != "assistant" {
+				return errors.New("invalid system message placement")
+			}
 		default:
 			return errors.New("unsupported message role")
 		}
 		content := message.Get("content")
+		if config := message.Get("output_config"); config.Exists() {
+			if role != "system" || !r.betas["mid-conversation-output-config-2026-07-01"] || fields(config, "effort") != nil || config.Get("effort").Str == "" {
+				return errors.New("invalid per-turn effort")
+			}
+			if err := r.effort(config.Get("effort")); err != nil {
+				return err
+			}
+			if content.IsArray() && len(content.Array()) == 0 {
+				continue
+			}
+		}
 		if content.Type == ojson.String && content.Str != "" {
 			last = ojson.Result{}
 			continue
@@ -116,7 +146,10 @@ func (r *requestRules) content(body ojson.Result) error {
 		if !content.IsArray() || len(blocks) == 0 {
 			return errors.New("expected non-empty message content")
 		}
-		for _, block := range blocks {
+		for j, block := range blocks {
+			if block.Get("type").Str == "compaction" && block.Get("signature").Exists() && (i != 0 || j != 0) {
+				return errors.New("signed compaction must be the first block")
+			}
 			if err := r.block(role, block); err != nil {
 				return err
 			}
@@ -145,6 +178,38 @@ func (r *requestRules) content(body ojson.Result) error {
 func (r *requestRules) tool(tool ojson.Result) error {
 	kind := tool.Get("type").Str
 	name := tool.Get("name").Str
+	allowed := "type name cache_control defer_loading"
+	switch kind {
+	case "", "custom":
+		allowed += " description input_schema input_examples strict eager_input_streaming"
+	case "computer_20250124", "computer_20251124":
+		allowed += " display_width_px display_height_px display_number"
+		if kind == "computer_20251124" {
+			allowed += " enable_zoom"
+		}
+	case "computer_toolset_20260801", "browser_toolset_20260801":
+		allowed = "type configs cache_control"
+	case "text_editor_20250728":
+		allowed += " max_characters"
+	case "code_execution_20250825", "code_execution_20260120":
+		return errors.New("unsupported Bedrock tool type: code execution")
+	}
+	if err := fields(tool, allowed); err != nil {
+		return err
+	}
+	for _, key := range []string{"strict", "eager_input_streaming", "enable_zoom"} {
+		if value := tool.Get(key); value.Exists() && value.Type != ojson.True && value.Type != ojson.False {
+			return fmt.Errorf("%s must be a boolean", key)
+		}
+	}
+	for _, key := range []string{"display_number", "max_characters"} {
+		if v := tool.Get(key); v.Exists() {
+			n, err := strconv.ParseUint(v.Raw, 10, 31)
+			if err != nil || n == 0 {
+				return fmt.Errorf("invalid %s", key)
+			}
+		}
+	}
 	deferred := tool.Get("defer_loading")
 	if deferred.Exists() && deferred.Type != ojson.True && deferred.Type != ojson.False {
 		return errors.New("defer_loading must be a boolean")
@@ -157,11 +222,29 @@ func (r *requestRules) tool(tool ojson.Result) error {
 		if name == "" || tool.Get("input_schema.type").Str != "object" {
 			return errors.New("custom tools require name and object input_schema")
 		}
+		if tool.Get("strict").Bool() {
+			if len(r.strict) >= 20 {
+				return errors.New("at most 20 strict tools are allowed")
+			}
+			schema, err := r.compileSchema(tool.Get("input_schema"))
+			if err != nil {
+				return err
+			}
+			r.strict[name] = schema
+		}
 	case "tool_search_tool_regex_20251119", "tool_search_tool_bm25_20251119":
+		if r.toolSearch || strings.HasPrefix(r.model, "claude-3-") {
+			return errors.New("invalid tool search selection")
+		}
+		r.toolSearch = true
 		if name != strings.TrimSuffix(kind, "_20251119") {
 			return errors.New("invalid search tool name")
 		}
 	case "computer_20251124", "computer_20250124":
+		if r.computer {
+			return errors.New("conflicting computer tools")
+		}
+		r.computer = true
 		beta := "computer-use-2025-11-24"
 		switch r.model {
 		case "claude-3-7-sonnet", "claude-opus-4", "claude-sonnet-4", "claude-opus-4-1", "claude-sonnet-4-5", "claude-haiku-4-5":
@@ -177,6 +260,25 @@ func (r *requestRules) tool(tool ojson.Result) error {
 			}
 		}
 	case "computer_toolset_20260801", "browser_toolset_20260801":
+		if r.computer {
+			return errors.New("conflicting computer tools")
+		}
+		r.computer = true
+		if configs := tool.Get("configs"); configs.Exists() {
+			if !configs.IsObject() {
+				return errors.New("invalid toolset configs")
+			}
+			for _, opts := range configs.Map() {
+				if err := fields(opts, "enabled defer_loading"); err != nil {
+					return err
+				}
+				for _, v := range opts.Map() {
+					if v.Type != ojson.True && v.Type != ojson.False {
+						return errors.New("toolset settings must be boolean")
+					}
+				}
+			}
+		}
 		if tool.Get("name").Exists() || !r.claude5() || tool.Get("display_width_px").Exists() || tool.Get("display_height_px").Exists() {
 			return errors.New("invalid toolset for model")
 		}
@@ -204,6 +306,9 @@ func (r *requestRules) block(role string, block ojson.Result) error {
 	}
 	switch kind {
 	case "text":
+		if err := fields(block, "type text citations cache_control"); err != nil {
+			return err
+		}
 		if block.Get("text").Type != ojson.String {
 			return errors.New("expected text content")
 		}
@@ -212,15 +317,26 @@ func (r *requestRules) block(role string, block ojson.Result) error {
 			return errors.New("invalid thinking block")
 		}
 		if kind == "thinking" {
+			if fields(block, "type thinking signature") != nil || block.Get("thinking").Type != ojson.String {
+				return errors.New("invalid thinking block")
+			}
 			sig := block.Get("signature").Str
 			if sig == "" || r.signatures[sig] {
 				return errors.New("missing or repeated thinking signature")
 			}
 			r.signatures[sig] = true
+		} else if fields(block, "type data") != nil || block.Get("data").Str == "" {
+			return errors.New("invalid redacted thinking")
 		}
 	case "compaction":
+		if fields(block, "type content signature tool_changes cache_control") != nil || block.Get("content").Str == "" {
+			return errors.New("invalid compaction block")
+		}
 		beta := "compact-2026-01-12"
 		if block.Get("signature").Exists() {
+			if block.Get("signature").Str == "" {
+				return errors.New("missing compaction signature")
+			}
 			beta = "compact-2026-09-04"
 		}
 		if !r.betas[beta] {
@@ -231,17 +347,30 @@ func (r *requestRules) block(role string, block ojson.Result) error {
 			return errors.New("media requires a user message")
 		}
 		src := block.Get("source")
+		if err := fields(block, "type source title context citations cache_control"); err != nil {
+			return err
+		}
+		if err := fields(src, "type media_type data"); err != nil {
+			return err
+		}
 		media := src.Get("media_type").Str
 		data := src.Get("data").Str
 		if kind == "document" {
+			doc := document{}
 			if citations := block.Get("citations"); citations.Exists() {
+				if err := fields(citations, "enabled"); err != nil {
+					return err
+				}
 				enabled := citations.Get("enabled")
 				if enabled.Type != ojson.True && enabled.Type != ojson.False {
 					return errors.New("expected boolean citations.enabled")
 				}
 				r.citations = r.citations || enabled.Bool()
+				doc.cited = enabled.Bool()
 			}
+			r.documents = append(r.documents, doc)
 			if src.Get("type").Str == "text" && media == "text/plain" && data != "" {
+				r.documents[len(r.documents)-1].limit = utf8.RuneCountInString(data)
 				return nil
 			}
 			if media != "application/pdf" {
@@ -261,7 +390,24 @@ func (r *requestRules) block(role string, block ojson.Result) error {
 		if err != nil || kind == "document" && !bytes.HasPrefix(decoded, []byte("%PDF-")) {
 			return errors.New("invalid base64 media or PDF header")
 		}
+		if kind == "document" {
+			if r.deadline.IsZero() {
+				r.deadline = time.Now().Add(2 * time.Second)
+			}
+			if r.readPDF == nil {
+				return errors.New("PDF validation unavailable")
+			}
+			pages, err := r.readPDF(decoded, r.deadline)
+			if err != nil {
+				return errors.New("invalid, encrypted or oversized PDF")
+			}
+			doc := &r.documents[len(r.documents)-1]
+			doc.pdf, doc.limit = true, pages
+		}
 	case "tool_addition", "tool_removal":
+		if err := fields(block, "type tool cache_control"); err != nil {
+			return err
+		}
 		tool := block.Get("tool")
 		if role != "system" || !(r.betas["mid-conversation-tool-changes-2026-07-01"] || r.betas["inline-tools-2026-09-15"]) {
 			return errors.New("invalid mid-conversation tool change")
@@ -271,7 +417,15 @@ func (r *requestRules) block(role string, block ojson.Result) error {
 			if block.Get("cache_control").Exists() && (definition.Get("cache_control").Exists() || definition.Get("defer_loading").Bool()) {
 				return errors.New("invalid tool addition cache checkpoint")
 			}
-			return r.tool(definition)
+			if err := r.tool(definition); err != nil {
+				return err
+			}
+			name := definition.Get("name").Str
+			if _, exists := r.tools[name]; exists || name == "" {
+				return errors.New("invalid inline tool name")
+			}
+			r.tools[name] = definition.Get("defer_loading").Bool()
+			return nil
 		}
 		deferred, exists := r.tools[tool.Get("name").Str]
 		if tool.Get("type").Str != "tool_reference" || !exists {
@@ -281,10 +435,35 @@ func (r *requestRules) block(role string, block ojson.Result) error {
 			return errors.New("cannot cache a deferred tool")
 		}
 	case "tool_use", "server_tool_use":
+		if err := fields(block, "type id name input cache_control toolset_name caller"); err != nil {
+			return err
+		}
 		if role != "assistant" || block.Get("id").Str == "" || block.Get("name").Str == "" || !block.Get("input").IsObject() {
 			return errors.New("invalid tool use")
 		}
 	case "tool_result", "tool_search_tool_result":
+		if err := fields(block, "type tool_use_id content is_error cache_control toolset_name"); err != nil {
+			return err
+		}
+		if role == "user" && kind == "tool_search_tool_result" || role == "assistant" && kind == "tool_result" {
+			return errors.New("invalid tool result role")
+		}
+		if content := block.Get("content"); content.IsArray() {
+			for _, item := range content.Array() {
+				switch item.Get("type").Str {
+				case "tool_reference":
+					if _, ok := r.tools[item.Get("tool_name").Str]; !ok {
+						return errors.New("unknown tool reference")
+					}
+				case "text", "image", "document":
+					if err := r.block("user", item); err != nil {
+						return err
+					}
+				default:
+					return errors.New("invalid tool result content")
+				}
+			}
+		}
 		if block.Get("tool_use_id").Str == "" {
 			return errors.New("missing tool_use_id")
 		}

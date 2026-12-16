@@ -54,6 +54,29 @@ var (
 	errPDFTime   = errors.New("reading the PDF ran out of time")
 )
 
+// PDFPages checks the cross-reference tables and reads the page tree using
+// the same resource bounds as attachment extraction. Scans need no text layer.
+func PDFPages(data []byte, deadline time.Time) (pages int, err error) {
+	if checkPDF(data, deadline) != "" {
+		return 0, errPDFSyntax
+	}
+	defer func() {
+		if recover() != nil {
+			pages, err = 0, errPDFSyntax
+		}
+	}()
+	source := &pdfSource{data: data, deadline: deadline}
+	reader, err := pdf.NewReader(source, int64(len(data)))
+	if err != nil {
+		return 0, errPDFSyntax
+	}
+	pages = reader.NumPage()
+	if pages < 1 || pages > maxPDFPages || source.late() {
+		return 0, errPDFLimit
+	}
+	return pages, nil
+}
+
 // pdfText reads the text of a PDF: its first maxPDFPages pages, at most
 // maxChars UTF-16 code units, until deadline. Encrypted files are unreadable.
 func pdfText(data []byte, maxChars int, deadline time.Time) (result extractedText) {

@@ -3,16 +3,20 @@
 package bedrock
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"mime"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/gin-gonic/gin"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 func modelID(name string) string {
@@ -23,23 +27,37 @@ func modelID(name string) string {
 		}
 	}
 	name = strings.TrimPrefix(name, "anthropic.")
-	name = strings.TrimSuffix(name, ":0")
-	name = strings.TrimSuffix(name, "-v1")
-	name = strings.TrimSuffix(name, "-v2")
-	for _, date := range []string{"-20250219", "-20250514", "-20250805", "-20250929", "-20251001", "-20251101"} {
-		name = strings.TrimSuffix(name, date)
+	name = strings.TrimSuffix(strings.TrimSuffix(name, ":0"), "-v1")
+	switch name {
+	case "claude-3-7-sonnet-20250219", "claude-opus-4-20250514", "claude-sonnet-4-20250514",
+		"claude-opus-4-1-20250805", "claude-sonnet-4-5-20250929", "claude-haiku-4-5-20251001", "claude-opus-4-5-20251101":
+		return name[:len(name)-len("-YYYYMMDD")]
+	default:
+		return name
 	}
-	return name
 }
 
 type requestRules struct {
-	model       string
-	betas       map[string]bool
-	tools       map[string]bool
-	breakpoints int
-	lastTTL     string
-	signatures  map[string]bool
-	citations   bool
+	optional, unions   int
+	request            *dto.ClaudeRequest
+	digest             [32]byte
+	format             *jsonschema.Schema
+	strict             map[string]*jsonschema.Schema
+	documents          []document
+	readPDF            func([]byte, time.Time) (int, error)
+	deadline           time.Time
+	explicitCompaction bool
+	automaticCache     bool
+	computer           bool
+	compactEdit        bool
+	toolSearch         bool
+	model              string
+	betas              map[string]bool
+	tools              map[string]bool
+	breakpoints        int
+	lastTTL            string
+	signatures         map[string]bool
+	citations          bool
 }
 
 func (r *requestRules) claude5() bool {
@@ -49,9 +67,16 @@ func (r *requestRules) claude5() bool {
 
 // Validate the original object as well as the DTO. Unknown or duplicate
 // fields would otherwise disappear on conversion but survive passthrough.
-func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest) error {
+func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest, readPDF func([]byte, time.Time) (int, error)) error {
+	// Check the transport again on retries, even for an already parsed body.
+	if len(req.CacheControl) > 0 && common.GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeAws {
+		settings, _ := common.GetContextKeyType[dto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting)
+		if settings.AwsApiType != dto.AwsApiTypeMantle {
+			return errors.New("InvokeModel requires block-level cache_control")
+		}
+	}
 	// A retry can be the first channel with validation enabled.
-	if validated, ok := c.Get("bedrock.validated"); ok && validated == req {
+	if validated, ok := c.Get("bedrock.validated"); ok && validated.(*requestRules).request == req {
 		return nil
 	}
 	h := c.Request.Header
@@ -84,11 +109,29 @@ func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest) error {
 		return errors.New("stream must be a boolean")
 	}
 	rules := requestRules{
+		request: req, readPDF: readPDF, strict: make(map[string]*jsonschema.Schema),
+		digest: sha256.Sum256(raw), automaticCache: body.Get("cache_control").Exists(),
 		model: modelID(req.Model), betas: make(map[string]bool),
 		tools: make(map[string]bool), signatures: make(map[string]bool),
 	}
-	if !strings.HasPrefix(rules.model, "claude-") {
-		return errors.New("expected a Claude model ID")
+	if base, _, ok, err := reasoning.ParseClaudeModelSuffix(req.Model, true); ok && err == nil {
+		rules.model = modelID(base)
+	}
+	switch rules.model {
+	case "claude-3-7-sonnet", "claude-opus-4", "claude-sonnet-4", "claude-opus-4-1",
+		"claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8",
+		"claude-opus-5", "claude-sonnet-5", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+		"claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2":
+	default:
+		return errors.New("unsupported Claude model ID")
+	}
+	if metadata := body.Get("metadata"); metadata.Exists() {
+		if err := fields(metadata, "user_id"); err != nil {
+			return err
+		}
+		if id := metadata.Get("user_id"); id.Exists() && (id.Type != ojson.String || len(id.Str) > 256) {
+			return errors.New("invalid metadata.user_id")
+		}
 	}
 	for _, line := range c.Request.Header.Values("anthropic-beta") {
 		for part := range strings.SplitSeq(line, ",") {
@@ -111,7 +154,7 @@ func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest) error {
 	if err := rules.content(body); err != nil {
 		return err
 	}
-	c.Set("bedrock.validated", req)
+	c.Set("bedrock.validated", &rules)
 	return nil
 }
 
@@ -158,15 +201,8 @@ func (r *requestRules) generation(body ojson.Result, req *dto.ClaudeRequest) err
 		}
 	}
 	effort := config.Get("effort")
-	if effort.Exists() {
-		switch effort.Str {
-		case "low", "medium", "high", "xhigh", "max":
-			if string(reasoning.ClaudeEffort(r.model, reasoning.Effort(effort.Str))) != effort.Str {
-				return errors.New("unsupported output_config.effort for model")
-			}
-		default:
-			return errors.New("invalid output_config.effort")
-		}
+	if err := r.effort(effort); err != nil {
+		return err
 	}
 	if thinking := body.Get("thinking"); thinking.Exists() {
 		if err := fields(thinking, "type budget_tokens display block_binding"); err != nil {
@@ -221,29 +257,27 @@ func (r *requestRules) generation(body ojson.Result, req *dto.ClaudeRequest) err
 		}
 		format = legacy
 	}
-	if format.Exists() && (format.Get("type").Str != "json_schema" || !format.Get("schema").IsObject()) {
-		return errors.New("expected a JSON schema output format")
+	if format.Exists() {
+		if fields(format, "type schema") != nil || format.Get("type").Str != "json_schema" {
+			return errors.New("expected a JSON schema output format")
+		}
+		schema, err := r.compileSchema(format.Get("schema"))
+		if err != nil {
+			return err
+		}
+		r.format = schema
 	}
 	if management := body.Get("context_management"); management.Exists() {
-		if !management.Get("edits").IsArray() {
-			return errors.New("context_management.edits must be an array")
-		}
-		for _, edit := range management.Get("edits").Array() {
-			switch edit.Get("type").Str {
-			case "clear_thinking_20251015", "clear_tool_uses_20250919":
-				if !r.betas["context-management-2025-06-27"] {
-					return errors.New("missing context management beta")
-				}
-			case "compact_20260112":
-				if !adaptive || !r.betas["compact-2026-01-12"] {
-					return errors.New("unsupported compaction model or missing beta")
-				}
-			default:
-				return errors.New("unsupported context management edit")
-			}
+		if err := r.contextManagement(management, adaptive); err != nil {
+			return err
 		}
 	}
 	if compact := body.Get("compaction"); compact.Exists() {
+		r.explicitCompaction = true
+		choice := body.Get("tool_choice.type").Str
+		if body.Get("context_management").Exists() || body.Get("stop_sequences").Exists() || format.Exists() || choice == "tool" || choice == "any" {
+			return errors.New("compaction cannot be combined with context_management, stop_sequences, structured output or forced tool choice")
+		}
 		if !r.betas["compact-2026-09-04"] || !strings.HasSuffix(r.model, "-5-5") || compact.Get("type").Str != "summarize" || fields(compact, "type instructions") != nil {
 			return errors.New("unsupported compaction request, model or beta")
 		}
@@ -256,10 +290,25 @@ func (r *requestRules) generation(body ojson.Result, req *dto.ClaudeRequest) err
 			return errors.New("safeguards must be an array")
 		}
 		for _, guard := range guards.Array() {
-			if guard.Get("type").Str != "dangerous_tool_use" || !guard.Get("classifier_context").IsObject() {
+			if fields(guard, "type classifier_context") != nil || guard.Get("type").Str != "dangerous_tool_use" || !guard.Get("classifier_context").IsObject() {
 				return errors.New("invalid safeguard")
 			}
 		}
 	}
 	return nil
+}
+
+func (r *requestRules) effort(value ojson.Result) error {
+	if !value.Exists() {
+		return nil
+	}
+	switch value.Str {
+	case "low", "medium", "high", "xhigh", "max":
+		if string(reasoning.ClaudeEffort(r.model, reasoning.Effort(value.Str))) != value.Str {
+			return errors.New("unsupported output_config.effort for model")
+		}
+		return nil
+	default:
+		return errors.New("invalid output_config.effort")
+	}
 }
