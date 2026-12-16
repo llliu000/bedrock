@@ -53,6 +53,7 @@ type requestRules struct {
 	codeExecution      bool
 	fineToolStreaming  bool
 	requiredTool       string
+	fixedEffort        reasoning.Effort
 	model              string
 	betas              map[string]bool
 	tools              map[string]bool
@@ -111,8 +112,8 @@ func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest, readPDF func([]byte
 	if base, _, ok, err := reasoning.ParseClaudeModelSuffix(req.Model, true); ok && err == nil {
 		rules.model = modelID(base)
 	}
-	// The compatibility surface is shared by the whole Claude family.
-	// Channel routing determines which individual model IDs are available.
+	// Check native thinking modes against the client's model before routing.
+	// Other compatibility features remain shared by the Claude family.
 	if id, ok := strings.CutPrefix(rules.model, "claude-"); !ok || id == "" || strings.ContainsAny(id, " \t\r\n") {
 		return errors.New("unsupported Claude model ID")
 	}
@@ -205,7 +206,16 @@ func (r *requestRules) generation(body ojson.Result, req *dto.ClaudeRequest) err
 			return errors.New("budget_tokens requires enabled thinking")
 		}
 		switch mode {
-		case "adaptive", "between_tools", "disabled":
+		case "adaptive":
+		case "between_tools", "disabled":
+			fixed, err := reasoning.ValidateClaudeThinkingOff(r.model, mode, reasoning.Effort(config.Get("effort").Str))
+			if err != nil {
+				return err
+			}
+			r.fixedEffort = fixed
+			if thinking.Get("display").Exists() {
+				return fmt.Errorf("thinking.display is not supported with thinking.type.%s", mode)
+			}
 		case "enabled":
 			budget := req.Thinking.BudgetTokens
 			interleaved := r.betas["interleaved-thinking-2025-05-14"] && len(body.Get("tools").Array()) > 0

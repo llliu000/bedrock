@@ -7,6 +7,7 @@ import (
 	"math"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -240,26 +241,17 @@ func (r *Response) ApplyToolStreaming(req *dto.ClaudeRequest) error {
 	if err != nil {
 		return err
 	}
-	var tools []common.RawMessage
-	if err := common.Unmarshal(raw, &tools); err != nil {
-		return err
-	}
-	for i, tool := range tools {
-		def := ojson.ParseBytes(tool)
+	tools := ojson.NewDoc(raw)
+	for i, def := range ojson.ParseBytes(raw).Array() {
 		kind := def.Get("type").Str
 		if (kind != "" && kind != "custom") || def.Get("eager_input_streaming").Exists() {
 			continue
 		}
-		tools[i], err = ojson.SetBytes(tool, "eager_input_streaming", true)
-		if err != nil {
+		if err := tools.Set(strconv.Itoa(i)+".eager_input_streaming", true); err != nil {
 			return err
 		}
 	}
-	raw, err = common.Marshal(tools)
-	if err != nil {
-		return err
-	}
-	req.Tools = common.RawMessage(raw)
+	req.Tools = common.RawMessage(tools.Bytes())
 	return nil
 }
 

@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -477,11 +478,130 @@ func TestBedrockNativeFirstEvent(t *testing.T) {
 	assert.NotContains(t, w.Body.String(), "text_delta")
 }
 
+func TestBedrockThinkingModes(t *testing.T) {
+	const body = `{"model":%q,"max_tokens":100,"thinking":{"type":%q},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"Hi"}]}`
+	for _, tc := range []struct {
+		model, accepted string
+	}{
+		{"claude-opus-5-5", ""},
+		{"claude-sonnet-5-5", "between_tools"},
+		{"claude-haiku-5-5", "disabled"},
+		{"claude-opus-5", "disabled"},
+		{"claude-sonnet-5", "disabled"},
+		{"claude-opus-4-8", "disabled"},
+		{"claude-opus-4-7", "disabled"},
+		{"claude-opus-4-6", "disabled"},
+		{"claude-sonnet-4-6", "disabled"},
+		{"claude-haiku-4-5-20251001", "disabled"},
+		{"claude-3-7-sonnet-20250219", "disabled"},
+		{"claude-fable-5", ""},
+		{"claude-fable-5-1", ""},
+		{"claude-fable-5-2", ""},
+		{"claude-mythos-preview", ""},
+		{"claude-mythos-5", ""},
+		{"claude-mythos-5-1", ""},
+		{"claude-mythos-5-2", ""},
+		{"global.anthropic.claude-sonnet-5-5-v1:0", "between_tools"},
+		{"us.anthropic.claude-opus-5-5", ""},
+		{"claude-sonnet-5-5-low", "between_tools"},
+	} {
+		for _, mode := range []string{"disabled", "between_tools"} {
+			t.Run(tc.model+"/"+mode, func(t *testing.T) {
+				c, _ := messages(t, fmt.Sprintf(body, tc.model, mode), true)
+				req, err := helper.GetAndValidateClaudeRequest(c)
+				if tc.accepted == mode {
+					require.NoError(t, err)
+					require.NotNil(t, req.Thinking)
+					assert.Equal(t, mode, req.Thinking.Type)
+					return
+				}
+				var apiErr *types.NewAPIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+				assert.True(t, types.IsSkipRetryError(apiErr))
+				wire := apiErr.ToClaudeError()
+				assert.Equal(t, "invalid_request_error", wire.Type)
+				assert.Contains(t, wire.Message, "thinking.type."+mode)
+			})
+		}
+	}
+}
+
+func TestBedrockThinkingOffEffort(t *testing.T) {
+	for _, tc := range []struct {
+		model, mode, effort, turn, wantError string
+	}{
+		{"claude-sonnet-5-5", "between_tools", "high", "high", ""},
+		{"claude-sonnet-5-5", "between_tools", "xhigh", "", "effort"},
+		{"claude-sonnet-5-5", "between_tools", "medium", "low", "cannot change"},
+		{"claude-haiku-5-5", "disabled", "max", "", "effort"},
+		{"claude-haiku-5-5", "disabled", "", "medium", ""},
+		{"claude-haiku-5-5", "disabled", "", "high", "cannot change"},
+		{"claude-opus-5", "disabled", "xhigh", "", "effort"},
+		{"claude-opus-5", "disabled", "high", "", ""},
+		{"claude-sonnet-5", "disabled", "max", "", ""},
+		{"claude-opus-4-8", "disabled", "max", "", ""},
+	} {
+		t.Run(tc.model+"/"+tc.effort+"/"+tc.turn, func(t *testing.T) {
+			var top, turn string
+			if tc.effort != "" {
+				top = fmt.Sprintf(`,"output_config":{"effort":%q}`, tc.effort)
+			}
+			if tc.turn != "" {
+				turn = fmt.Sprintf(`,{"role":"system","content":[],"output_config":{"effort":%q}}`, tc.turn)
+			}
+			body := fmt.Sprintf(`{"model":%q,"max_tokens":100,"stream":true,"thinking":{"type":%q}%s,"messages":[{"role":"user","content":"hello"}%s]}`, tc.model, tc.mode, top, turn)
+			c, _ := messages(t, body, true)
+			c.Request.Header.Set("anthropic-beta", "mid-conversation-output-config-2026-07-01")
+			_, err := helper.GetAndValidateClaudeRequest(c)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestBedrockNativeThinkingOff(t *testing.T) {
+	for _, tc := range []struct{ model, mode string }{
+		{"claude-sonnet-5-5", "between_tools"},
+		{"claude-opus-4-8", "disabled"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			var attempts atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				attempts.Add(1)
+				var sent dto.ClaudeRequest
+				assert.NoError(t, common.DecodeJson(req.Body, &sent))
+				assert.Equal(t, &dto.Thinking{Type: tc.mode}, sent.Thinking)
+				assert.Equal(t, "low", sent.GetEfforts())
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprintf(w, `{"type":"error","error":{"type":"invalid_request_error","message":"unsupported thinking.type.%s"}}`, tc.mode)
+			}))
+			defer upstream.Close()
+			body := fmt.Sprintf(`{"model":%q,"max_tokens":100,"thinking":{"type":%q},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"Hi"}]}`, tc.model, tc.mode)
+			c, _ := messages(t, body, true)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, tc.model)
+			req, err := helper.GetAndValidateClaudeRequest(c)
+			require.NoError(t, err)
+			apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, req))
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+			assert.EqualValues(t, 1, attempts.Load())
+		})
+	}
+}
+
 func TestBedrockBetweenToolsWithoutTools(t *testing.T) {
-	c, w, check, req := localMessages(t, `{"model":"claude-opus-4-8","max_tokens":100,"thinking":{"type":"between_tools"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"Hi"}]}`, "")
-	require.False(t, check.CanRelayMessages(req))
+	c, w, check, req := localMessages(t, `{"model":"claude-sonnet-5-5","max_tokens":100,"thinking":{"type":"between_tools"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"Hi"}]}`, "")
+	require.True(t, check.CanRelayMessages(req))
 	require.NoError(t, check.Prepare(req, 1, requestplugin.PDFTextPages))
-	assert.Nil(t, req.Thinking)
+	require.NotNil(t, req.Thinking)
+	assert.Equal(t, "between_tools", req.Thinking.Type)
 	replyText(t, c, req.Model, "OK")
 	require.NoError(t, check.Finish(&dto.Usage{}))
 	assert.JSONEq(t, `[{"type":"text","text":"OK"}]`, ojson.Parse(w.Body.String()).Get("content").Raw)
@@ -1035,6 +1155,19 @@ func TestBedrockFineToolStream(t *testing.T) {
 		require.ErrorContains(t, err, "tool_choice")
 		assert.NotContains(t, w.Body.String(), "toolu_wrong")
 	})
+	for _, choice := range []string{"auto", "any"} {
+		t.Run(choice, func(t *testing.T) {
+			body := fmt.Sprintf(`{"model":"claude-opus-4-8","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"note","input_schema":{"type":"object"},"eager_input_streaming":true}],"tool_choice":{"type":%q}}`, choice)
+			_, _, check, _ := localMessages(t, body, "")
+			require.NoError(t, check.Check("message_start", []byte(fineToolStart)))
+			err := check.Check("message_delta", []byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`))
+			if choice == "any" {
+				require.ErrorContains(t, err, "required tool")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 	for _, reason := range []string{"end_turn", "tool_use", "refusal", "max_tokens"} {
 		t.Run(reason, func(t *testing.T) {
 			c, w, check, _ := localMessages(t, fineToolBody, fineToolBeta)

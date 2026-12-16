@@ -36,6 +36,7 @@ type claudeCapabilities struct {
 	// offEffortAtMostHigh marks models that accept effort high or below only
 	// while thinking is off (disabled or between_tools).
 	offEffortAtMostHigh bool
+	fixedEffortWhenOff  bool
 	// defaultEffort is the effort the model runs at when a request sets none:
 	// medium on Claude Opus 5.5 and Haiku 5.5 and high on every other model
 	// (https://platform.claude.com/docs/en/build-with-claude/effort).
@@ -74,6 +75,7 @@ func claudeCapabilitiesFor(model string) claudeCapabilities {
 		capabilities.supportsDisable = false
 		capabilities.disableAsBetweenTools = strings.HasPrefix(model, "claude-sonnet-5-5")
 		capabilities.offEffortAtMostHigh = capabilities.disableAsBetweenTools
+		capabilities.fixedEffortWhenOff = capabilities.disableAsBetweenTools
 		if strings.HasPrefix(model, "claude-opus-5-5") {
 			capabilities.defaultEffort = EffortMedium
 		}
@@ -95,6 +97,7 @@ func claudeCapabilitiesFor(model string) claudeCapabilities {
 		capabilities.offEffortAtMostHigh = strings.HasPrefix(model, "claude-opus-5") || strings.HasPrefix(model, "claude-haiku-5")
 		if strings.HasPrefix(model, "claude-haiku-5") {
 			capabilities.defaultEffort = EffortMedium
+			capabilities.fixedEffortWhenOff = true
 		}
 		capabilities.supportsEffort = true
 		capabilities.supportsXHigh = true
@@ -110,6 +113,37 @@ func claudeCapabilitiesFor(model string) claudeCapabilities {
 	}
 
 	return capabilities
+}
+
+// ValidateClaudeThinkingOff checks an explicit native request before any
+// conversion. A nonempty result is the effort that later turns must retain.
+func ValidateClaudeThinkingOff(model, mode string, effort Effort) (Effort, error) {
+	c := claudeCapabilitiesFor(model)
+	switch mode {
+	case "disabled":
+		if c.disableAsBetweenTools {
+			return "", fmt.Errorf("thinking.type.disabled is not supported for %s. Use thinking.type.between_tools instead", model)
+		}
+		if !c.supportsDisable {
+			return "", fmt.Errorf("thinking.type.disabled is not supported for %s. Use thinking.type.adaptive instead", model)
+		}
+	case "between_tools":
+		if !c.disableAsBetweenTools {
+			return "", fmt.Errorf("thinking.type.between_tools is not supported for %s", model)
+		}
+	default:
+		return "", fmt.Errorf("invalid thinking.type %q", mode)
+	}
+	if c.offEffortAtMostHigh && (effort == EffortXHigh || effort == EffortMax) {
+		return "", fmt.Errorf("output_config.effort must be high or lower with thinking.type.%s on %s", mode, model)
+	}
+	if !c.fixedEffortWhenOff {
+		return "", nil
+	}
+	if effort == "" {
+		effort = c.defaultEffort
+	}
+	return effort, nil
 }
 
 func RenderClaude(model string, intent Intent, maxTokens *uint, adapterBudgetPercentage float64) (ClaudeRender, error) {

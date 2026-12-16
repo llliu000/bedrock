@@ -136,6 +136,9 @@ func (r *requestRules) content(body ojson.Result) error {
 			if err := validateEffort(config.Get("effort")); err != nil {
 				return err
 			}
+			if r.fixedEffort != "" && config.Get("effort").Str != string(r.fixedEffort) {
+				return errors.New("output_config.effort cannot change between turns when up-front thinking is off")
+			}
 			if content.IsArray() && len(content.Array()) == 0 {
 				continue
 			}
@@ -259,7 +262,8 @@ func (r *requestRules) tool(tool ojson.Result) error {
 		if name == "" || tool.Get("input_schema.type").Str != "object" {
 			return errors.New("custom tools require name and object input_schema")
 		}
-		if r.request.IsStream(nil) && (r.betas[fineToolBeta] || tool.Get("eager_input_streaming").Bool()) {
+		if r.request.IsStream(nil) && (tool.Get("eager_input_streaming").Bool() ||
+			r.betas[fineToolBeta] && !tool.Get("eager_input_streaming").Exists()) {
 			r.fineToolStreaming = true
 		}
 		if tool.Get("strict").Bool() {

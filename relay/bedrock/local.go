@@ -63,12 +63,19 @@ func (l *localRequest) verify(sig, kind, prefix, value string) bool {
 	return hmac.Equal([]byte(tag), []byte(want))
 }
 
+// ThinkingOff reports an explicit request to skip up-front thinking.
+// Omitting the field would turn thinking back on for some models.
+func (r *Response) ThinkingOff() bool {
+	if r.rules == nil || r.rules.request.Thinking == nil {
+		return false
+	}
+	mode := r.rules.request.Thinking.Type
+	return mode == "disabled" || mode == "between_tools"
+}
+
 // CanRelayMessages keeps native cache checkpoints, structured outputs and
 // streaming intact. Gateway signatures and local edits must stay local.
 func (r *Response) CanRelayMessages(req *dto.ClaudeRequest) bool {
-	if req.Thinking != nil && req.Thinking.Type == "between_tools" {
-		return false
-	}
 	if r.rules == nil || r.rules.explicitCompaction || len(req.ContextManagement) != 0 ||
 		len(req.Safeguards) != 0 || r.rules.betas[safeguardBeta] || r.rules.betas["thinking-binding-controls-2026-08-01"] ||
 		r.rules.toolSearch || r.rules.computer || r.rules.codeExecution || r.rules.betas[fallbackBeta] {
@@ -95,6 +102,11 @@ func (r *Response) CanRelayMessages(req *dto.ClaudeRequest) bool {
 func (r *Response) ExtensionRejected(message string) bool {
 	m := strings.ToLower(message)
 	req := r.rules.request
+	// A mode rejection is final, even when "between_tools" also matches
+	// the generic tool-extension fallback below.
+	if r.ThinkingOff() && (strings.Contains(m, "thinking") || strings.Contains(m, "between_tools")) {
+		return false
+	}
 	return r.rules.breakpoints > 0 && (strings.Contains(m, "cache_control") || strings.Contains(m, "prompt-caching")) ||
 		r.FineToolStreaming() && strings.Contains(m, "eager_input_streaming") ||
 		len(req.GetTools()) > 0 && strings.Contains(m, "tool") ||
@@ -269,7 +281,10 @@ func (r *Response) Prepare(req *dto.ClaudeRequest, estimate int, readPDF func([]
 		req.System = system.String()
 	}
 	req.Safeguards, req.CacheControl, req.ContextManagement, req.Compaction = nil, nil, nil, nil
-	req.Tools, req.ToolChoice, req.Thinking, req.OutputConfig, req.OutputFormat = nil, nil, nil, nil, nil
+	req.Tools, req.ToolChoice, req.OutputConfig, req.OutputFormat = nil, nil, nil, nil
+	if !r.ThinkingOff() {
+		req.Thinking = nil
+	}
 	req.Metadata = nil
 	return r.CachePrefixes()
 }

@@ -571,7 +571,9 @@ func FromClaude(req *dto.ClaudeRequest) (Intent, []types.ConversionDiagnostic, e
 			intent.Mode = ModeEnabled
 		case "adaptive":
 			intent.Mode = ModeAdaptive
-		case "disabled":
+		case "disabled", "between_tools":
+			// Both modes turn off up-front thinking. Native Messages
+			// passthrough retains the distinction for tool updates.
 			intent.Mode = ModeDisabled
 			intent.Effort = EffortNone
 		default:
