@@ -78,6 +78,11 @@ func (r *Response) record() {
 		"duration_ms":                 time.Since(r.start).Milliseconds(),
 		"tool_input_fragments":        r.fragments,
 	}
+	if status := r.LocalCacheStatus(); status != "" {
+		report["local_cache_status"] = status
+		report["local_cache_read_input_tokens"] = r.local.cache.read
+		report["local_cache_creation_input_tokens"] = r.local.cache.written
+	}
 	if !r.firstEvent.IsZero() {
 		report["first_event_ms"] = r.firstEvent.Sub(r.start).Milliseconds()
 	}

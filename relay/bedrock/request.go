@@ -12,7 +12,6 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/gin-gonic/gin"
@@ -68,13 +67,6 @@ func (r *requestRules) claude5() bool {
 // Validate the original object as well as the DTO. Unknown or duplicate
 // fields would otherwise disappear on conversion but survive passthrough.
 func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest, readPDF func([]byte, time.Time) (int, error)) error {
-	// Check the transport again on retries, even for an already parsed body.
-	if len(req.CacheControl) > 0 && common.GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeAws {
-		settings, _ := common.GetContextKeyType[dto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting)
-		if settings.AwsApiType != dto.AwsApiTypeMantle {
-			return errors.New("InvokeModel requires block-level cache_control")
-		}
-	}
 	// A retry can be the first channel with validation enabled.
 	if validated, ok := c.Get("bedrock.validated"); ok && validated.(*requestRules).request == req {
 		return nil

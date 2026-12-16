@@ -61,10 +61,6 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		return types.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), types.ErrorCodeInvalidApiType, types.ErrOptionWithSkipRetry())
 	}
 	adaptor.Init(info)
-	if validate {
-		bedrock.Begin(c, info.UpstreamModelName, info.IsStream).Observe(info.UserId, info.ChannelId, info.StartTime)
-		defer bedrock.End(c)
-	}
 
 	if info.ChannelSetting.SystemPrompt != "" {
 		if request.System == nil {
@@ -91,14 +87,29 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		}
 	}
 
-	requiresNative := validate && (len(request.Compaction) != 0 || len(request.Safeguards) != 0 ||
-		request.Thinking != nil && len(request.Thinking.BlockBinding) != 0)
+	if validate {
+		check := bedrock.Begin(c, info.UpstreamModelName, info.IsStream)
+		defer bedrock.End(c)
+		check.Observe(info.UserId, info.ChannelId, info.StartTime)
+		if err := check.Prepare(request, info.GetEstimatePromptTokens(), requestplugin.PDFTextPages); err != nil {
+			return types.WithClaudeError(types.ClaudeError{Type: "invalid_request_error", Message: err.Error()}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		// Local extensions have been consumed. Keep the original headers and
+		// streaming preference intact for retries on other channels.
+		headers, stream, beta := c.Request.Header, info.IsStream, info.IsClaudeBetaQuery
+		c.Request.Header = headers.Clone()
+		c.Request.Header.Del("Anthropic-Beta")
+		info.IsClaudeBetaQuery = false
+		info.IsStream = request.IsStream(c.Request)
+		defer func() {
+			c.Request.Header, info.IsStream, info.IsClaudeBetaQuery = headers, stream, beta
+		}()
+		c.Header("X-New-API-Bedrock-Compatibility", "local")
+		c.Header("X-New-API-Prompt-Cache", check.LocalCacheStatus())
+	}
 	if !model_setting.GetGlobalSettings().PassThroughRequestEnabled &&
 		!info.ChannelSetting.PassThroughBodyEnabled &&
 		service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName) {
-		if requiresNative {
-			return types.WithClaudeError(types.ClaudeError{Type: "invalid_request_error", Message: "compaction, safeguards and thinking.block_binding require a native Messages upstream"}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
-		}
 		usage, newApiErr := textRequestViaResponses(c, info, adaptor, request)
 		if newApiErr != nil {
 			return newApiErr
@@ -108,7 +119,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	}
 
 	var requestBody io.Reader
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	// Raw passthrough would reintroduce unsupported client fields and
+	// skip conversion on non-Messages upstreams.
+	if !validate && (model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled) {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
@@ -123,9 +136,6 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			return newConvertRequestFailedError(c, info, err)
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
-		if requiresNative && info.GetFinalRequestRelayFormat() != types.RelayFormatClaude {
-			return types.WithClaudeError(types.ClaudeError{Type: "invalid_request_error", Message: "compaction, safeguards and thinking.block_binding require a native Messages upstream"}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
-		}
 		jsonData, err := common.Marshal(convertedRequest)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
@@ -170,6 +180,13 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	if resp != nil {
 		httpResp = resp.(*http.Response)
+		if validate && !info.IsStream && strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream") {
+			httpResp.Body.Close()
+			return types.WithClaudeError(types.ClaudeError{Type: "api_error", Message: "expected a complete upstream message"}, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
+		if validate && info.IsStream && strings.HasPrefix(httpResp.Header.Get("Content-Type"), "application/json") {
+			info.IsStream = false
+		}
 		info.IsStream = info.IsStream || strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream")
 		if httpResp.StatusCode != http.StatusOK {
 			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
@@ -194,6 +211,15 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 func settleClaudeResponse(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) *types.NewAPIError {
 	if check := bedrock.Current(c); check != nil {
+		if check.Buffered != nil {
+			info.IsStream = true
+			helper.SetEventStreamHeaders(c)
+			if err := check.Emit(func(event string, data []byte) error {
+				return helper.ClaudeChunkData(c, dto.ClaudeResponse{Type: event}, string(data))
+			}); err != nil && !c.Writer.Written() {
+				return types.WithClaudeError(types.ClaudeError{Type: "api_error", Message: err.Error()}, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			}
+		}
 		if err := check.Finish(usage); err != nil {
 			apiErr := types.WithClaudeError(types.ClaudeError{Type: "api_error", Message: err.Error()}, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 			if !info.IsStream || !c.Writer.Written() {

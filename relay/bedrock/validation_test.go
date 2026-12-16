@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
@@ -17,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/bedrock"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
@@ -110,27 +113,30 @@ func TestBedrockOptIn(t *testing.T) {
 	request, err = helper.GetAndValidateClaudeRequest(c)
 	require.NoError(t, err)
 	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{AwsApiType: dto.AwsApiTypeInvokeModel})
-	require.ErrorContains(t, bedrock.ValidateRequest(c, request, nil), "block-level")
+	require.NoError(t, bedrock.ValidateRequest(c, request, nil))
 }
 
 func onePageDocument() string {
 	var b strings.Builder
 	b.WriteString("%PDF-1.4\n")
+	const stream = "BT /F1 12 Tf 72 700 Td (Paris) Tj ET"
 	var offsets []int
 	for i, object := range []string{
 		"<< /Type /Catalog /Pages 2 0 R >>",
 		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+		fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(stream), stream),
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
 	} {
 		offsets = append(offsets, b.Len())
 		fmt.Fprintf(&b, "%d 0 obj\n%s\nendobj\n", i+1, object)
 	}
 	xref := b.Len()
-	b.WriteString("xref\n0 4\n0000000000 65535 f \n")
+	b.WriteString("xref\n0 6\n0000000000 65535 f \n")
 	for _, off := range offsets {
 		fmt.Fprintf(&b, "%010d 00000 n \n", off)
 	}
-	fmt.Fprintf(&b, "trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
+	fmt.Fprintf(&b, "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
 	return base64.StdEncoding.EncodeToString([]byte(b.String()))
 }
 
@@ -181,12 +187,19 @@ func TestBedrockRejectsWrongModelAfterChannelConversion(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				assert.Equal(t, tc.path, req.URL.Path)
+				assert.Empty(t, req.Header.Get("Anthropic-Beta"))
+				var sent map[string]any
+				assert.NoError(t, common.DecodeJson(req.Body, &sent))
+				for _, name := range []string{"output_config", "cache_control", "thinking", "safeguards"} {
+					assert.NotContains(t, sent, name)
+				}
+				assert.Contains(t, fmt.Sprint(sent), "JSON schema")
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(tc.response))
 			}))
 			defer upstream.Close()
-			c, w := messages(t, `{"model":"claude-opus-4-8","max_tokens":100,"messages":[{"role":"user","content":"hello"}]}`, true)
-			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{BedrockClaudeValidation: true})
+			c, w := messages(t, `{"model":"claude-opus-4-8","max_tokens":100,"messages":[{"role":"user","content":"hello"}],"cache_control":{"type":"ephemeral"},"thinking":{"type":"adaptive"},"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}},"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]}`, true)
+			c.Request.Header.Set("Anthropic-Beta", "structured-outputs-2025-11-13")
 			common.SetContextKey(c, constant.ContextKeyChannelType, tc.channel)
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, "claude-opus-4-8")
@@ -198,9 +211,195 @@ func TestBedrockRejectsWrongModelAfterChannelConversion(t *testing.T) {
 			require.ErrorContains(t, apiErr, "response model")
 			assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
 			assert.Empty(t, w.Body.String())
+			assert.Equal(t, "structured-outputs-2025-11-13", c.Request.Header.Get("Anthropic-Beta"))
 			assert.Nil(t, bedrock.Current(c))
 		})
 	}
+}
+
+func localMessages(t *testing.T, body, beta string) (*gin.Context, *httptest.ResponseRecorder, *bedrock.Response, *dto.ClaudeRequest) {
+	t.Helper()
+	c, recorder := messages(t, body, true)
+	if beta != "" {
+		c.Request.Header.Set("Anthropic-Beta", beta)
+	}
+	request, err := helper.GetAndValidateClaudeRequest(c)
+	require.NoError(t, err)
+	check := bedrock.Begin(c, request.Model, request.IsStream(c.Request))
+	check.Observe(42, 77, time.Now())
+	attempt, err := common.DeepCopy(request)
+	require.NoError(t, err)
+	return c, recorder, check, attempt
+}
+
+func replyText(t *testing.T, c *gin.Context, model, text string) {
+	t.Helper()
+	raw, err := common.Marshal(text)
+	require.NoError(t, err)
+	service.IOCopyBytesGracefully(c, nil, fmt.Appendf(nil, `{"id":"msg_a","type":"message","role":"assistant","model":%q,"content":[{"type":"text","text":%s}],"stop_reason":"end_turn","usage":{"input_tokens":30,"output_tokens":7}}`, model, raw))
+}
+
+func TestLocalBedrockCompaction(t *testing.T) {
+	const beta = "compact-2026-09-04"
+	c, w, check, req := localMessages(t, `{"model":"claude-opus-5-5","max_tokens":2000,"stream":true,"messages":[{"role":"user","content":"hi"}],"compaction":{"type":"summarize","instructions":"Keep names"}}`, beta)
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	assert.False(t, req.IsStream(c.Request))
+	assert.Empty(t, req.Compaction)
+	assert.Contains(t, req.Messages[len(req.Messages)-1].Content, "Keep names")
+	replyText(t, c, req.Model, "summary")
+	assert.Empty(t, w.Body.String())
+	require.NotEmpty(t, check.Buffered)
+	var events []string
+	require.NoError(t, check.Emit(func(event string, data []byte) error {
+		events = append(events, event)
+		return helper.ClaudeChunkData(c, dto.ClaudeResponse{Type: event}, string(data))
+	}))
+	usage := &dto.Usage{PromptTokens: 30, CompletionTokens: 7, TotalTokens: 37}
+	before := *usage
+	require.NoError(t, check.Finish(usage))
+	assert.Equal(t, before, *usage)
+	assert.Equal(t, []string{"message_start", "content_block_start", "content_block_stop", "message_delta", "message_stop"}, events)
+	assert.Contains(t, w.Body.String(), "local_v1.")
+	wire := ojson.ParseBytes(check.Buffered)
+	assert.Equal(t, "compaction", wire.Get("stop_reason").Str)
+	assert.Equal(t, int64(30), wire.Get("usage.iterations.0.input_tokens").Int())
+	block := wire.Get("content.0").Raw
+	for _, tamper := range []bool{false, true} {
+		b := block
+		if tamper {
+			b = strings.Replace(b, "summary", "forged", 1)
+		}
+		_, _, next, continuation := localMessages(t, fmt.Sprintf(`{"model":"claude-opus-5-5","max_tokens":2000,"messages":[{"role":"user","content":[%s,{"type":"text","text":"continue"}]}]}`, b), beta)
+		err := next.Prepare(continuation, 30, requestplugin.PDFTextPages)
+		if tamper {
+			require.ErrorContains(t, err, "signature")
+		} else {
+			require.NoError(t, err)
+			assert.Contains(t, continuation.Messages[0].Content, "summary")
+		}
+	}
+}
+
+func TestLocalBedrockTools(t *testing.T) {
+	const tools = `"tools":[{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"},{"name":"find_city","input_schema":{"type":"object"},"defer_loading":true}]`
+	const beta = "tool-search-tool-2025-10-19"
+	c, w, check, req := localMessages(t, `{"model":"claude-sonnet-4-6","max_tokens":2048,"messages":[{"role":"user","content":"find cities"}],`+tools+`}`, beta)
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	assert.Empty(t, req.Tools)
+	assert.NotContains(t, req.GetStringSystem(), "find_city")
+	nonce := regexp.MustCompile(`"call":"([^"]+)"`).FindStringSubmatch(req.GetStringSystem())
+	require.Len(t, nonce, 2)
+	replyText(t, c, req.Model, fmt.Sprintf(`{"call":%q,"name":"tool_search_tool_regex","input":{"query":"find_c.*"}}`, nonce[1]))
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	wire := ojson.Parse(w.Body.String())
+	assert.Equal(t, "pause_turn", wire.Get("stop_reason").Str)
+	assert.Equal(t, "find_city", wire.Get("content.1.content.tool_references.0.tool_name").Str)
+	c, w, check, req = localMessages(t, fmt.Sprintf(`{"model":"claude-sonnet-4-6","max_tokens":2048,"messages":[{"role":"user","content":"find cities"},{"role":"assistant","content":%s},{"role":"user","content":"continue"}],%s,"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]}`, wire.Get("content").Raw, tools), beta)
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	assert.Contains(t, req.GetStringSystem(), "find_city")
+	nonce = regexp.MustCompile(`"call":"([^"]+)"`).FindStringSubmatch(req.GetStringSystem())
+	require.Len(t, nonce, 2)
+	replyText(t, c, req.Model, fmt.Sprintf(`{"call":%q,"name":"find_city","input":{}}`, nonce[1]))
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	assert.Equal(t, "refusal", ojson.Parse(w.Body.String()).Get("stop_reason").Str)
+	assert.NotContains(t, w.Body.String(), "find_city")
+}
+
+func TestLocalBedrockInvalidStructuredStream(t *testing.T) {
+	c, w, check, req := localMessages(t, `{"model":"claude-sonnet-4-6","max_tokens":2048,"stream":true,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}`, "")
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	replyText(t, c, req.Model, "[]")
+	require.ErrorContains(t, check.Finish(&dto.Usage{}), "schema")
+	assert.Empty(t, w.Body.String())
+	assert.Empty(t, check.Buffered)
+}
+
+func TestLocalBedrockDocumentStream(t *testing.T) {
+	c, w, check, req := localMessages(t, fmt.Sprintf(`{"model":"claude-sonnet-4-6","max_tokens":2048,"stream":true,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":%q},"citations":{"enabled":true}}]}]}`, onePageDocument()), "")
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	assert.Contains(t, req.Messages[0].Content, "[[source:1]] Paris")
+	replyText(t, c, req.Model, "Paris[[source:1]]")
+	require.NotEmpty(t, check.Buffered)
+	require.NoError(t, check.Emit(func(event string, data []byte) error {
+		return helper.ClaudeChunkData(c, dto.ClaudeResponse{Type: event}, string(data))
+	}))
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	assert.Contains(t, w.Body.String(), "citations_delta")
+	assert.Contains(t, w.Body.String(), `"start_page_number":1`)
+	assert.Contains(t, w.Body.String(), `"end_page_number":2`)
+	assert.NotContains(t, w.Body.String(), "[[source:")
+}
+
+func TestLocalBedrockContextEdits(t *testing.T) {
+	c, w, check, req := localMessages(t, `{"model":"claude-sonnet-4-6","max_tokens":2048,
+	"messages":[{"role":"user","content":"query"},{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"lookup","input":{"city":"Paris"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"old value"},{"type":"text","text":"continue"}]}],
+	"context_management":{"edits":[{"type":"clear_tool_uses_20250919","trigger":{"type":"tool_uses","value":1},"keep":{"type":"tool_uses","value":0},"clear_tool_inputs":true}]}}`, "context-management-2025-06-27")
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	assert.Empty(t, req.ContextManagement)
+	assert.NotContains(t, req.Messages[1].Content, "Paris")
+	assert.NotContains(t, req.Messages[2].Content, "old value")
+	assert.Contains(t, req.Messages[2].Content, "continue")
+	replyText(t, c, req.Model, "result")
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	assert.Equal(t, int64(1), ojson.Parse(w.Body.String()).Get("context_management.applied_edits.0.cleared_tool_uses").Int())
+}
+
+func TestLocalBedrockThinkingBinding(t *testing.T) {
+	const beta = "thinking-binding-controls-2026-08-01"
+	const body = `{"model":"claude-sonnet-4-6","max_tokens":2048,"thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":%q}},"messages":[{"role":"user","content":%q}%s]}`
+	c, w, check, req := localMessages(t, fmt.Sprintf(body, "error", "original", ""), beta)
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	replyText(t, c, req.Model, "hi")
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	blocks := ojson.Parse(w.Body.String()).Get("content")
+	assert.True(t, strings.HasPrefix(blocks.Get("0.signature").Str, "local_v1."))
+	history := fmt.Sprintf(`,{"role":"assistant","content":%s},{"role":"user","content":"continue"}`, blocks.Raw)
+	for _, tc := range []struct {
+		mode, prefix string
+		fail, drop   bool
+	}{
+		{"error", "original", false, false},
+		{"error", "edited", true, false},
+		{"drop_block", "edited", false, true},
+	} {
+		c, w, check, req := localMessages(t, fmt.Sprintf(body, tc.mode, tc.prefix, history), beta)
+		err := check.Prepare(req, 30, requestplugin.PDFTextPages)
+		if tc.fail {
+			require.ErrorContains(t, err, "prefix")
+			continue
+		}
+		require.NoError(t, err)
+		replyText(t, c, req.Model, "next")
+		require.NoError(t, check.Finish(&dto.Usage{}))
+		assert.Equal(t, tc.drop, ojson.Parse(w.Body.String()).Get("input_transformations.0").Exists())
+	}
+}
+
+func TestLocalBedrockPrefixCache(t *testing.T) {
+	const body = `{"model":"claude-sonnet-4-6","max_tokens":2048,"messages":[{"role":"user","content":%q}],"cache_control":{"type":"ephemeral"}}`
+	long := common.GetUUID() + strings.Repeat("the quick brown fox ", 500)
+	for _, tc := range []struct {
+		user         int
+		text, status string
+	}{
+		{42, "short", "below-minimum"},
+		{42, long, "write"},
+		{42, long, "hit"},
+		{43, long, "write"},
+	} {
+		c, w, check, req := localMessages(t, fmt.Sprintf(body, tc.text), "")
+		check.Observe(tc.user, 77, time.Now())
+		require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+		assert.Equal(t, tc.status, check.LocalCacheStatus())
+		replyText(t, c, req.Model, "result")
+		require.NoError(t, check.Finish(&dto.Usage{}))
+		assert.Equal(t, tc.status, check.Diagnostics()["local_cache_status"])
+		assert.Equal(t, int64(30), ojson.Parse(w.Body.String()).Get("usage.input_tokens").Int())
+		assert.Equal(t, false, check.Diagnostics()["cache_hit"])
+	}
+	_, _, next, req := localMessages(t, fmt.Sprintf(`{"model":"claude-sonnet-4-6","max_tokens":2048,"messages":[{"role":"user","content":%q},{"role":"assistant","content":"result"},{"role":"user","content":"continue"}],"cache_control":{"type":"ephemeral"}}`, long), "")
+	require.NoError(t, next.Prepare(req, 30, requestplugin.PDFTextPages))
+	assert.Equal(t, "partial", next.LocalCacheStatus())
 }
 
 func TestBedrockResponseValidation(t *testing.T) {

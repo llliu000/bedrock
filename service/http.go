@@ -47,13 +47,15 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 		return
 	}
 
-	body := io.NopCloser(bytes.NewBuffer(data))
-
 	// We shouldn't set the header before we parse the response body, because the parse part may fail.
 	// And then we will have to send an error response, but in this case, the header has already been set.
 	// So the httpClient will be confused by the response.
 	// For example, Postman will report error, and we cannot check the response at all.
 	if check := bedrock.Current(c); check != nil {
+		data = check.Normalize(data)
+		if data == nil {
+			return
+		}
 		if check.Check("", data) != nil {
 			return
 		}
@@ -84,6 +86,7 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 		c.Writer.WriteHeader(http.StatusOK)
 	}
 
+	body := io.NopCloser(bytes.NewBuffer(data))
 	_, err := io.Copy(c.Writer, body)
 	if err != nil {
 		logger.LogError(c, common.LogText("failed to copy response body: %s", err.Error()))

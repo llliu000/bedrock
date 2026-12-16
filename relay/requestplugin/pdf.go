@@ -80,6 +80,21 @@ func PDFPages(data []byte, deadline time.Time) (pages int, err error) {
 // pdfText reads the text of a PDF: its first maxPDFPages pages, at most
 // maxChars UTF-16 code units, until deadline. Encrypted files are unreadable.
 func pdfText(data []byte, maxChars int, deadline time.Time) (result extractedText) {
+	return extractPDF(data, maxChars, deadline, nil)
+}
+
+// PDFTextPages keeps page boundaries for Messages citations. A partial
+// extraction must never be presented as a complete document.
+func PDFTextPages(data []byte, deadline time.Time) ([]string, error) {
+	var pages []string
+	result := extractPDF(data, 1<<20, deadline, &pages)
+	if result.unchecked != "" || result.truncated {
+		return nil, errors.New("PDF text is incomplete or unavailable")
+	}
+	return pages, nil
+}
+
+func extractPDF(data []byte, maxChars int, deadline time.Time, textPages *[]string) (result extractedText) {
 	if reason := checkPDF(data, deadline); reason != "" {
 		return extractedText{unchecked: reason}
 	}
@@ -102,11 +117,18 @@ func pdfText(data []byte, maxChars int, deadline time.Time) (result extractedTex
 	}
 	for number := 1; number <= min(pages, maxPDFPages) && !extractor.done(); number++ {
 		page := reader.Page(number)
+		if textPages != nil {
+			*textPages = append(*textPages, "")
+		}
 		if page.V.IsNull() {
 			continue
 		}
 		extractor.sink.newline()
+		start := extractor.sink.text.Len()
 		extractor.readContent(page.V.Key("Contents"), page.Resources(), 0)
+		if textPages != nil {
+			(*textPages)[number-1] = strings.TrimSpace(extractor.sink.text.String()[start:])
+		}
 	}
 	return extractor.result()
 }

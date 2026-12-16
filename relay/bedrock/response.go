@@ -17,6 +17,8 @@ import (
 // payload, so native Claude, AWS and translated streams obey the same rules.
 type Response struct {
 	observations
+	local                   *localRequest
+	Buffered                []byte
 	rules                   *requestRules
 	model                   string
 	stream                  bool
@@ -147,6 +149,9 @@ func (r *Response) block(block ojson.Result) (*streamBlock, error) {
 		if name == "" || block.Get("id").Str == "" || !block.Get("input").IsObject() {
 			return nil, errors.New("invalid response tool use")
 		}
+		if l := r.local; l != nil && (l.nonce == "" || !l.available(name) || l.guarded && name != l.search) {
+			return nil, errors.New("unavailable tool requested by upstream")
+		}
 		if r.rules != nil {
 			if b.kind == "server_tool_use" && (!r.rules.toolSearch || !strings.HasPrefix(name, "tool_search_tool_")) {
 				return nil, errors.New("unexpected server tool")
@@ -193,7 +198,7 @@ func (r *Response) stop(reason string) error {
 	if r.rules == nil {
 		return nil
 	}
-	if r.rules.explicitCompaction && (reason != "compaction" || !r.compactionSeen || r.next != 1) {
+	if r.rules.explicitCompaction && reason != "refusal" && reason != "max_tokens" && (reason != "compaction" || !r.compactionSeen || r.next != 1) {
 		return errors.New("expected a single signed compaction result")
 	}
 	if reason == "end_turn" && r.rules.format != nil {
@@ -416,6 +421,12 @@ func (r *Response) Finish(usage *dto.Usage) error {
 			return errors.New("missing compaction usage")
 		}
 		r.input, r.read, r.written = int64(u.InputTokens), int64(u.CacheReadInputTokens), int64(u.CacheCreationInputTokens)
+		if r.local != nil && r.local.summary {
+			// The iteration is a local presentation of the original usage.
+			// Retain the upstream adaptor's billing units and semantics.
+			r.record()
+			return nil
+		}
 		usage.PromptTokens = u.InputTokens
 		usage.CompletionTokens = u.OutputTokens
 		usage.TotalTokens = u.InputTokens + u.OutputTokens

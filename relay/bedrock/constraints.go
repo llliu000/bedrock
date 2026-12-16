@@ -182,8 +182,12 @@ func (r *requestRules) citation(c ojson.Result) error {
 	if doc.pdf {
 		unit, minimum, limit = "page", 1, doc.limit+1
 	}
-	start, e1 := strconv.Atoi(c.Get("start_" + unit + "_index").Raw)
-	end, e2 := strconv.Atoi(c.Get("end_" + unit + "_index").Raw)
+	field := unit + "_index"
+	if doc.pdf && (c.Get("start_page_number").Exists() || c.Get("end_page_number").Exists()) {
+		field = "page_number"
+	}
+	start, e1 := strconv.Atoi(c.Get("start_" + field).Raw)
+	end, e2 := strconv.Atoi(c.Get("end_" + field).Raw)
 	if c.Get("type").Str != unit+"_location" || e1 != nil || e2 != nil || start < minimum || start >= end || end > limit {
 		return errors.New("invalid document citation range")
 	}
