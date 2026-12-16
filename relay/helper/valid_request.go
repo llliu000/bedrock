@@ -10,7 +10,9 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/bedrock"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -326,6 +328,12 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 	}
 	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxTokensToSample) {
 		return nil, errors.New("max_tokens is invalid")
+	}
+	settings, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	if settings.BedrockClaudeValidation && c.Request.URL.Path == "/v1/messages" {
+		if err := bedrock.ValidateRequest(c, textRequest); err != nil {
+			return nil, types.WithClaudeError(types.ClaudeError{Type: "invalid_request_error", Message: err.Error()}, 400, types.ErrOptionWithSkipRetry())
+		}
 	}
 
 	//if textRequest.Stream {

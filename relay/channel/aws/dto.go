@@ -27,6 +27,7 @@ type AwsClaudeRequest struct {
 	ToolChoice        any                 `json:"tool_choice,omitempty"`
 	Safeguards        json.RawMessage     `json:"safeguards,omitempty"`
 	ContextManagement json.RawMessage     `json:"context_management,omitempty"`
+	Compaction        json.RawMessage     `json:"compaction,omitempty"`
 	Thinking          *dto.Thinking       `json:"thinking,omitempty"`
 	OutputConfig      json.RawMessage     `json:"output_config,omitempty"`
 	//Metadata         json.RawMessage     `json:"metadata,omitempty"`

@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/bedrock"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
@@ -30,9 +31,21 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		return types.NewErrorWithStatusCode(fmt.Errorf("invalid request type, expected *dto.ClaudeRequest, got %T", info.Request), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
 
+	validate := info.ChannelSetting.BedrockClaudeValidation && c.Request.URL.Path == "/v1/messages"
+	if validate {
+		if err := bedrock.ValidateRequest(c, claudeReq); err != nil {
+			return types.WithClaudeError(types.ClaudeError{Type: "invalid_request_error", Message: err.Error()}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+	}
+
 	request, err := common.DeepCopy(claudeReq)
 	if err != nil {
 		return types.NewError(fmt.Errorf("failed to copy request to ClaudeRequest: %w", err), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+	}
+	if !validate {
+		// Preserve the previous typed request on channels that have not
+		// opted into compaction iteration accounting.
+		request.Compaction = nil
 	}
 
 	err = helper.ModelMappedHelper(c, info, request)
@@ -48,6 +61,10 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		return types.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), types.ErrorCodeInvalidApiType, types.ErrOptionWithSkipRetry())
 	}
 	adaptor.Init(info)
+	if validate {
+		bedrock.Begin(c, info.UpstreamModelName, info.IsStream)
+		defer bedrock.End(c)
+	}
 
 	if info.ChannelSetting.SystemPrompt != "" {
 		if request.System == nil {
@@ -74,16 +91,20 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		}
 	}
 
+	requiresNative := validate && (len(request.Compaction) != 0 || len(request.Safeguards) != 0 ||
+		request.Thinking != nil && len(request.Thinking.BlockBinding) != 0)
 	if !model_setting.GetGlobalSettings().PassThroughRequestEnabled &&
 		!info.ChannelSetting.PassThroughBodyEnabled &&
 		service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName) {
+		if requiresNative {
+			return types.WithClaudeError(types.ClaudeError{Type: "invalid_request_error", Message: "compaction, safeguards and thinking.block_binding require a native Messages upstream"}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
 		usage, newApiErr := textRequestViaResponses(c, info, adaptor, request)
 		if newApiErr != nil {
 			return newApiErr
 		}
 
-		service.PostTextConsumeQuota(c, info, usage, nil)
-		return nil
+		return settleClaudeResponse(c, info, usage)
 	}
 
 	var requestBody io.Reader
@@ -102,6 +123,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			return newConvertRequestFailedError(c, info, err)
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
+		if requiresNative && info.GetFinalRequestRelayFormat() != types.RelayFormatClaude {
+			return types.WithClaudeError(types.ClaudeError{Type: "invalid_request_error", Message: "compaction, safeguards and thinking.block_binding require a native Messages upstream"}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
 		jsonData, err := common.Marshal(convertedRequest)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
@@ -165,6 +189,23 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		return newAPIError
 	}
 
-	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), nil)
+	return settleClaudeResponse(c, info, usage.(*dto.Usage))
+}
+
+func settleClaudeResponse(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) *types.NewAPIError {
+	if check := bedrock.Current(c); check != nil {
+		if err := check.Finish(usage); err != nil {
+			apiErr := types.WithClaudeError(types.ClaudeError{Type: "api_error", Message: err.Error()}, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+			if !info.IsStream || !c.Writer.Written() {
+				return apiErr
+			}
+			// Preserve settlement for partial output. Native streams may
+			// have sent their own terminal error before returning usage.
+			if !info.StreamStatus.ResponseFailed() {
+				helper.StreamErrorData(c, info.RelayFormat, apiErr)
+			}
+		}
+	}
+	service.PostTextConsumeQuota(c, info, usage, nil)
 	return nil
 }

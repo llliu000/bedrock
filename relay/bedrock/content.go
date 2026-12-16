@@ -1,0 +1,295 @@
+package bedrock
+
+import (
+	"bytes"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/MoeForge/moego/ojson"
+)
+
+// Bedrock orders cache checkpoints by tools, system, then messages.
+func (r *requestRules) checkpoint(control ojson.Result) error {
+	if !control.Exists() {
+		return nil
+	}
+	if fields(control, "type ttl") != nil || control.Get("type").Str != "ephemeral" {
+		return errors.New("invalid cache_control")
+	}
+	ttl := control.Get("ttl")
+	if ttl.Exists() && ttl.Str != "5m" && ttl.Str != "1h" {
+		return errors.New("invalid cache_control.ttl")
+	}
+	if ttl.Str == "1h" && r.lastTTL == "5m" {
+		return errors.New("1h cache checkpoints must precede 5m checkpoints")
+	}
+	r.lastTTL = "5m"
+	if ttl.Str == "1h" {
+		r.lastTTL = "1h"
+	}
+	r.breakpoints++
+	if r.breakpoints > 4 {
+		return errors.New("at most four cache checkpoints are allowed")
+	}
+	return nil
+}
+
+func (r *requestRules) content(body ojson.Result) error {
+	tools := body.Get("tools")
+	if tools.Exists() && !tools.IsArray() {
+		return errors.New("tools must be an array")
+	}
+	active := false
+	definitions := tools.Array()
+	for _, tool := range definitions {
+		if err := r.tool(tool); err != nil {
+			return err
+		}
+		if name := tool.Get("name").Str; name != "" {
+			if _, exists := r.tools[name]; exists {
+				return errors.New("duplicate tool name")
+			}
+			r.tools[name] = tool.Get("defer_loading").Bool()
+		}
+		active = active || !tool.Get("defer_loading").Bool()
+		if err := r.checkpoint(tool.Get("cache_control")); err != nil {
+			return err
+		}
+	}
+	if !active && len(definitions) > 0 {
+		return errors.New("at least one tool must not be deferred")
+	}
+	if choice := body.Get("tool_choice"); choice.Exists() {
+		switch choice.Get("type").Str {
+		case "tool", "any":
+			if mode := body.Get("thinking.type").Str; mode == "enabled" || mode == "adaptive" {
+				return errors.New("thinking does not support forced tool use")
+			}
+			if choice.Get("type").Str == "tool" {
+				if _, exists := r.tools[choice.Get("name").Str]; !exists {
+					return errors.New("tool_choice requires a declared tool")
+				}
+			}
+		case "auto", "none":
+		default:
+			return errors.New("invalid tool_choice")
+		}
+	}
+	if system := body.Get("system"); system.Exists() && system.Type != ojson.String {
+		if !system.IsArray() {
+			return errors.New("invalid system prompt")
+		}
+		for _, block := range system.Array() {
+			if block.Get("type").Str != "text" || block.Get("text").Type != ojson.String {
+				return errors.New("expected system text")
+			}
+			if err := r.checkpoint(block.Get("cache_control")); err != nil {
+				return err
+			}
+		}
+	}
+	messages := body.Get("messages").Array()
+	var last ojson.Result
+	for i, message := range messages {
+		if err := fields(message, "role content output_config"); err != nil {
+			return err
+		}
+		role := message.Get("role").Str
+		switch role {
+		case "user", "assistant":
+		case "system":
+			if i == 0 || (!r.claude5() && r.model != "claude-opus-4-8") {
+				return errors.New("invalid mid-conversation system message")
+			}
+		default:
+			return errors.New("unsupported message role")
+		}
+		content := message.Get("content")
+		if content.Type == ojson.String && content.Str != "" {
+			last = ojson.Result{}
+			continue
+		}
+		blocks := content.Array()
+		if !content.IsArray() || len(blocks) == 0 {
+			return errors.New("expected non-empty message content")
+		}
+		for _, block := range blocks {
+			if err := r.block(role, block); err != nil {
+				return err
+			}
+			last = block.Get("cache_control")
+			if block.Get("type").Str == "tool_addition" && !last.Exists() {
+				last = block.Get("tool.definition.cache_control")
+			}
+			if err := r.checkpoint(last); err != nil {
+				return err
+			}
+		}
+	}
+	if r.citations && (body.Get("output_format").Exists() || body.Get("output_config.format").Exists()) {
+		return errors.New("citations cannot be combined with structured outputs")
+	}
+	automatic := body.Get("cache_control")
+	if automatic.Exists() && last.Exists() {
+		r.breakpoints--
+		if last.Get("ttl").Str != automatic.Get("ttl").Str && (last.Get("ttl").Str == "1h" || automatic.Get("ttl").Str == "1h") {
+			return errors.New("conflicting cache checkpoint TTLs")
+		}
+	}
+	return r.checkpoint(automatic)
+}
+
+func (r *requestRules) tool(tool ojson.Result) error {
+	kind := tool.Get("type").Str
+	name := tool.Get("name").Str
+	deferred := tool.Get("defer_loading")
+	if deferred.Exists() && deferred.Type != ojson.True && deferred.Type != ojson.False {
+		return errors.New("defer_loading must be a boolean")
+	}
+	if deferred.Bool() && (tool.Get("cache_control").Exists() || strings.HasPrefix(kind, "tool_search_tool_")) {
+		return errors.New("invalid deferred tool")
+	}
+	switch kind {
+	case "", "custom":
+		if name == "" || tool.Get("input_schema.type").Str != "object" {
+			return errors.New("custom tools require name and object input_schema")
+		}
+	case "tool_search_tool_regex_20251119", "tool_search_tool_bm25_20251119":
+		if name != strings.TrimSuffix(kind, "_20251119") {
+			return errors.New("invalid search tool name")
+		}
+	case "computer_20251124", "computer_20250124":
+		beta := "computer-use-2025-11-24"
+		switch r.model {
+		case "claude-3-7-sonnet", "claude-opus-4", "claude-sonnet-4", "claude-opus-4-1", "claude-sonnet-4-5", "claude-haiku-4-5":
+			beta = "computer-use-2025-01-24"
+		}
+		if (kind == "computer_20250124") != (beta == "computer-use-2025-01-24") || !r.betas[beta] || name != "computer" {
+			return errors.New("invalid computer tool or missing matching computer-use beta")
+		}
+		for _, key := range []string{"display_width_px", "display_height_px"} {
+			n, err := strconv.ParseUint(tool.Get(key).Raw, 10, 31)
+			if err != nil || n == 0 {
+				return errors.New("invalid computer display dimensions")
+			}
+		}
+	case "computer_toolset_20260801", "browser_toolset_20260801":
+		if tool.Get("name").Exists() || !r.claude5() || tool.Get("display_width_px").Exists() || tool.Get("display_height_px").Exists() {
+			return errors.New("invalid toolset for model")
+		}
+	case "bash_20250124", "text_editor_20250728", "text_editor_20250124", "text_editor_20250429", "memory_20250818":
+		want, _, _ := strings.Cut(kind, "_")
+		if want == "text" {
+			want = "str_replace_based_edit_tool"
+			if kind == "text_editor_20250124" {
+				want = "str_replace_editor"
+			}
+		}
+		if name != want {
+			return fmt.Errorf("expected tool name %s", want)
+		}
+	default:
+		return errors.New("unsupported Bedrock tool type")
+	}
+	return nil
+}
+
+func (r *requestRules) block(role string, block ojson.Result) error {
+	kind := block.Get("type").Str
+	if role == "system" && kind != "text" && kind != "tool_addition" && kind != "tool_removal" {
+		return errors.New("invalid system content")
+	}
+	switch kind {
+	case "text":
+		if block.Get("text").Type != ojson.String {
+			return errors.New("expected text content")
+		}
+	case "thinking", "redacted_thinking":
+		if role != "assistant" || block.Get("cache_control").Exists() {
+			return errors.New("invalid thinking block")
+		}
+		if kind == "thinking" {
+			sig := block.Get("signature").Str
+			if sig == "" || r.signatures[sig] {
+				return errors.New("missing or repeated thinking signature")
+			}
+			r.signatures[sig] = true
+		}
+	case "compaction":
+		beta := "compact-2026-01-12"
+		if block.Get("signature").Exists() {
+			beta = "compact-2026-09-04"
+		}
+		if !r.betas[beta] {
+			return errors.New("missing compaction beta")
+		}
+	case "image", "document":
+		if role != "user" {
+			return errors.New("media requires a user message")
+		}
+		src := block.Get("source")
+		media := src.Get("media_type").Str
+		data := src.Get("data").Str
+		if kind == "document" {
+			if citations := block.Get("citations"); citations.Exists() {
+				enabled := citations.Get("enabled")
+				if enabled.Type != ojson.True && enabled.Type != ojson.False {
+					return errors.New("expected boolean citations.enabled")
+				}
+				r.citations = r.citations || enabled.Bool()
+			}
+			if src.Get("type").Str == "text" && media == "text/plain" && data != "" {
+				return nil
+			}
+			if media != "application/pdf" {
+				return errors.New("expected a PDF or plain text document")
+			}
+		} else {
+			switch media {
+			case "image/png", "image/jpeg", "image/webp", "image/gif":
+			default:
+				return errors.New("invalid image media_type")
+			}
+		}
+		if src.Get("type").Str != "base64" || data == "" {
+			return errors.New("expected a base64 media source")
+		}
+		decoded, err := base64.StdEncoding.DecodeString(data)
+		if err != nil || kind == "document" && !bytes.HasPrefix(decoded, []byte("%PDF-")) {
+			return errors.New("invalid base64 media or PDF header")
+		}
+	case "tool_addition", "tool_removal":
+		tool := block.Get("tool")
+		if role != "system" || !(r.betas["mid-conversation-tool-changes-2026-07-01"] || r.betas["inline-tools-2026-09-15"]) {
+			return errors.New("invalid mid-conversation tool change")
+		}
+		if tool.Get("type").Str == "tool_definition" && kind == "tool_addition" && r.betas["inline-tools-2026-09-15"] {
+			definition := tool.Get("definition")
+			if block.Get("cache_control").Exists() && (definition.Get("cache_control").Exists() || definition.Get("defer_loading").Bool()) {
+				return errors.New("invalid tool addition cache checkpoint")
+			}
+			return r.tool(definition)
+		}
+		deferred, exists := r.tools[tool.Get("name").Str]
+		if tool.Get("type").Str != "tool_reference" || !exists {
+			return errors.New("expected a reference to a declared tool")
+		}
+		if deferred && block.Get("cache_control").Exists() {
+			return errors.New("cannot cache a deferred tool")
+		}
+	case "tool_use", "server_tool_use":
+		if role != "assistant" || block.Get("id").Str == "" || block.Get("name").Str == "" || !block.Get("input").IsObject() {
+			return errors.New("invalid tool use")
+		}
+	case "tool_result", "tool_search_tool_result":
+		if block.Get("tool_use_id").Str == "" {
+			return errors.New("missing tool_use_id")
+		}
+	default:
+		return errors.New("unsupported content block")
+	}
+	return nil
+}

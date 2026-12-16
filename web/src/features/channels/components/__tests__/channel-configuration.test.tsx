@@ -1716,6 +1716,40 @@ test('channel request processing plugins save in their order and a deleted insta
   ])
 })
 
+test.each([
+  [1, false],
+  [14, true],
+  [33, false],
+] as const)(
+  'provider %s loads and saves Bedrock Claude validation when initially %s',
+  async (type, enabled) => {
+    editingChannel = {
+      ...editingChannel,
+      type,
+      setting: enabled ? '{"bedrock_claude_validation":true}' : '{}',
+    }
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = userEvent.setup()
+    render(<ConfigurationHarness currentRow={editingChannel} />)
+    await screen.findByDisplayValue('Existing channel')
+    await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+    const toggle = screen.getByRole('switch', {
+      name: 'Bedrock Claude validation',
+    })
+    expect(toggle).toHaveAttribute('aria-checked', String(enabled))
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-checked', String(!enabled))
+    await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+    await waitFor(() => expect(put).toHaveBeenCalled())
+    const payload = put.mock.calls[0]?.[1] as { setting: string }
+    expect(JSON.parse(payload.setting).bedrock_claude_validation ?? false).toBe(
+      !enabled
+    )
+  }
+)
+
 test('request processing configuration does not mark the network category as configured', async () => {
   editingChannel = {
     ...editingChannel,

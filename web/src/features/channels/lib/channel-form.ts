@@ -273,6 +273,7 @@ export const channelFormSchema = z
     tls_insecure_skip_verify: z.boolean().optional(),
     no_charge_empty_failure: z.boolean().optional(),
     pass_through_body_enabled: z.boolean().optional(),
+    bedrock_claude_validation: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
@@ -480,6 +481,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   tls_insecure_skip_verify: false,
   no_charge_empty_failure: false,
   pass_through_body_enabled: false,
+  bedrock_claude_validation: false,
   responses_websocket_enabled: false,
   system_prompt: '',
   system_prompt_override: false,
@@ -533,6 +535,7 @@ export function transformChannelToFormDefaults(
     tls_insecure_skip_verify: false,
     no_charge_empty_failure: false,
     pass_through_body_enabled: false,
+    bedrock_claude_validation: false,
     responses_websocket_enabled: false,
     system_prompt: '',
     system_prompt_override: false,
@@ -561,6 +564,7 @@ export function transformChannelToFormDefaults(
         tls_insecure_skip_verify: parsed.tls_insecure_skip_verify === true,
         no_charge_empty_failure: parsed.no_charge_empty_failure === true,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
+        bedrock_claude_validation: parsed.bedrock_claude_validation === true,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
         system_prompt: parsed.system_prompt || '',
@@ -720,6 +724,7 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     thinking_to_content: formData.thinking_to_content || false,
     proxy: formData.proxy?.trim() || '',
     pass_through_body_enabled: formData.pass_through_body_enabled === true,
+    bedrock_claude_validation: formData.bedrock_claude_validation || undefined,
     // A plugin channel shows the switch only when its plugin can serve it.
     responses_websocket_enabled:
       (supportsResponsesWebSocket(formData.type) ||

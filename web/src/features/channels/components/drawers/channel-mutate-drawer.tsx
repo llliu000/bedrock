@@ -46,6 +46,7 @@ import {
   type ComponentProps,
   type ReactNode,
   useEffect,
+  useId,
   useState,
   useMemo,
   useCallback,
@@ -106,6 +107,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { SecureVerificationDialog } from '@/features/auth/secure-verification'
+import { SettingsSwitchField } from '@/features/system-settings/components/settings-form-layout'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
 import { fromRequestPluginConfigDraft } from '@/features/task-plugins/lib/request-plugins'
@@ -343,6 +345,7 @@ const SENSITIVE_FORM_FIELDS = [
   'tls_insecure_skip_verify',
   'no_charge_empty_failure',
   'pass_through_body_enabled',
+  'bedrock_claude_validation',
   'responses_websocket_enabled',
   'system_prompt',
   'system_prompt_override',
@@ -451,6 +454,7 @@ export function ChannelMutateDrawer({
   currentRow,
 }: ChannelMutateDrawerProps) {
   const { t, i18n } = useTranslation()
+  const bedrockValidationId = useId()
   const queryClient = useQueryClient()
   const { setOpen } = useChannels()
   const currentUser = useAuthStore((s) => s.auth.user)
@@ -5048,6 +5052,23 @@ export function ChannelMutateDrawer({
                 {formatFields}
                 {ollamaOpenAIChatFields}
                 {thinkingFields}
+                <FormField
+                  control={form.control}
+                  name='bedrock_claude_validation'
+                  render={({ field }) => (
+                    <SettingsSwitchField
+                      controlId={bedrockValidationId}
+                      className='px-4 py-3'
+                      label={t('Bedrock Claude validation')}
+                      description={t(
+                        'Check /v1/messages requests and responses against Amazon Bedrock Claude rules for any upstream provider.'
+                      )}
+                      checked={field.value === true}
+                      onCheckedChange={field.onChange}
+                      disabled={sensitiveLocked || isSubmitting}
+                    />
+                  )}
+                />
                 {passthroughFields}
                 {systemPromptFields}
                 {systemPromptOverrideFields}

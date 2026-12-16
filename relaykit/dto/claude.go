@@ -244,6 +244,7 @@ type ClaudeRequest struct {
 	Tools             any             `json:"tools,omitempty"`
 	Safeguards        json.RawMessage `json:"safeguards,omitempty"`
 	ContextManagement json.RawMessage `json:"context_management,omitempty"`
+	Compaction        json.RawMessage `json:"compaction,omitempty"`
 	OutputConfig      json.RawMessage `json:"output_config,omitempty"`
 	OutputFormat      json.RawMessage `json:"output_format,omitempty"`
 	Container         json.RawMessage `json:"container,omitempty"`

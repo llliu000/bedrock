@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/bedrock"
 
 	"github.com/gin-gonic/gin"
 )
@@ -52,7 +53,19 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 	// And then we will have to send an error response, but in this case, the header has already been set.
 	// So the httpClient will be confused by the response.
 	// For example, Postman will report error, and we cannot check the response at all.
-	if src != nil {
+	if check := bedrock.Current(c); check != nil {
+		if check.Check("", data) != nil {
+			return
+		}
+		c.Header("Content-Type", "application/json")
+		if src != nil {
+			for _, name := range []string{"Request-Id", "X-Amzn-Requestid", "Retry-After"} {
+				if value := src.Header.Get(name); value != "" {
+					c.Header(name, value)
+				}
+			}
+		}
+	} else if src != nil {
 		for k, v := range src.Header {
 			if !ShouldCopyUpstreamHeader(c, k, v) {
 				continue
