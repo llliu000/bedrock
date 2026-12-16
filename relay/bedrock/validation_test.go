@@ -852,6 +852,77 @@ func TestLocalBedrockPrefixCache(t *testing.T) {
 	assert.Equal(t, "partial", next.LocalCacheStatus())
 }
 
+func TestBedrockMessagesInputTokens(t *testing.T) {
+	const body = `{"model":%q,"max_tokens":100,"messages":[{"role":"user","content":%s}]%s}`
+	for _, tc := range []struct {
+		name, model, content, extra string
+		input, want                 int
+	}{
+		{"short message", "claude-opus-4-8", `"Hi"`, "", 1, 9},
+		{"text block", "us.anthropic.claude-sonnet-4-6-v1:0", `[{"type":"text","text":"Hello"}]`, "", 1, 8},
+		{"dated model", "claude-haiku-4-5-20251001", `"Yes"`, "", 1, 8},
+		{"new family", "claude-fable-5-2", `"Two words"`, "", 2, 11},
+		{"already framed", "claude-opus-4-8", `"Hi"`, "", 9, 9},
+		{"adaptive", "claude-opus-4-8", `"Seth is twice as old as Brooke. How old is Brooke?"`, `,"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}`, 53, 53},
+		{"zero", "claude-opus-5-5", `"Hi"`, "", 0, 0},
+		{"requested cache", "claude-mythos-5-2", `"Hi"`, `,"cache_control":{"type":"ephemeral"}`, 1, 1},
+		{"system prompt", "claude-sonnet-5-5", `"Hi"`, `,"system":"brief"`, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, w, check, req := localMessages(t, fmt.Sprintf(body, tc.model, tc.content, tc.extra), "")
+			require.NoError(t, check.CachePrefixes())
+			check.InputHeaders(w.Header())
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, req.Model)
+			info := relaycommon.GenRelayInfoClaude(c, req)
+			info.InitChannelMeta(c)
+			raw := fmt.Appendf(nil, `{"id":"msg_a","type":"message","role":"assistant","model":%q,"content":[{"type":"text","text":"Hello"}],"stop_reason":"end_turn","usage":{"input_tokens":%d,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":10,"service_tier":"standard","vendor_id":9007199254740993}}`, tc.model, tc.input)
+			state := &claude.ClaudeResponseInfo{}
+			require.Nil(t, claude.HandleClaudeResponseData(c, info, state, nil, raw))
+			require.NoError(t, check.Finish(state.Usage))
+			assert.Equal(t, tc.input, state.Usage.PromptTokens)
+			assert.EqualValues(t, tc.input, check.Diagnostics()["input_tokens_with_cache"])
+			assert.Equal(t, fmt.Sprint(tc.input), w.Header().Get("X-New-API-Received-Input-Tokens"))
+			if tc.input == tc.want {
+				assert.JSONEq(t, string(raw), w.Body.String())
+				return
+			}
+			usage := ojson.Parse(w.Body.String()).Get("usage")
+			assert.EqualValues(t, tc.want, usage.Get("input_tokens").Int())
+			assert.Equal(t, fmt.Sprint(tc.want), w.Header().Get("X-New-API-Input-Token-Estimate"))
+			assert.Equal(t, "local_messages_estimate", usage.Get("input_tokens_source").Str)
+			assert.Equal(t, "10", usage.Get("output_tokens").Raw)
+			assert.Equal(t, "standard", usage.Get("service_tier").Str)
+			assert.Equal(t, "9007199254740993", usage.Get("vendor_id").Raw)
+		})
+	}
+}
+
+func TestBedrockMessagesStreamInputTokens(t *testing.T) {
+	for _, tc := range []struct {
+		usage, want string
+		received    int
+	}{
+		{`{"output_tokens":1}`, `{"output_tokens":1}`, 1},
+		{`{"input_tokens":1,"output_tokens":1}`, `{"input_tokens":9,"output_tokens":1,"input_tokens_source":"local_messages_estimate"}`, 1},
+		{`{"input_tokens":12,"output_tokens":1}`, `{"input_tokens":12,"output_tokens":1}`, 12},
+	} {
+		_, _, check, req := localMessages(t, `{"model":"claude-sonnet-5-5","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"Hello"}]}`, "")
+		require.NoError(t, check.Prepare(req, 2, requestplugin.PDFTextPages))
+		start, err := check.StreamEvent("message_start", []byte(`{"type":"message_start","message":{"type":"message","role":"assistant","id":"msg_a","model":"claude-sonnet-5-5","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}`))
+		require.NoError(t, err)
+		assert.Equal(t, "9", ojson.ParseBytes(start).Get("message.usage.input_tokens").Raw)
+		delta := fmt.Appendf(nil, `{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":%s}`, tc.usage)
+		out, err := check.StreamEvent("message_delta", delta)
+		require.NoError(t, err)
+		assert.JSONEq(t, tc.want, ojson.ParseBytes(out).Get("usage").Raw)
+		_, err = check.StreamEvent("message_stop", []byte(`{"type":"message_stop"}`))
+		require.NoError(t, err)
+		require.NoError(t, check.Finish(&dto.Usage{}))
+		assert.EqualValues(t, tc.received, check.Diagnostics()["input_tokens_with_cache"])
+	}
+}
+
 func TestBedrockUnrequestedCache(t *testing.T) {
 	const body = `{"model":"claude-opus-4-8","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"hello"%s}]}]%s}`
 	const control = `,"cache_control":{"type":"ephemeral"}`

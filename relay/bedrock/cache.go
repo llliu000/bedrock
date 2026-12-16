@@ -25,6 +25,8 @@ type prefixCache struct {
 	model                string
 	total, read, written int
 	estimate             int
+	shortTextTokens      int
+	nonText              bool
 	pending              strings.Builder
 	recent               [20]struct {
 		digest [sha256.Size]byte
@@ -63,6 +65,17 @@ func (r *Response) CachePrefixes() error {
 		}
 	}
 	p.estimate = p.total + tokenkit.Estimate(p.model, p.pending.String())
+	// Some compatible endpoints count just the text. Only consider a
+	// fallback when a single plain turn is shorter than its role framing.
+	// Estimate the complete turn with the requested model's tokenizer family.
+	if r.rules.breakpoints == 0 && req.System == nil && req.Tools == nil && !p.nonText &&
+		len(req.Messages) == 1 && req.Messages[0].Role == "user" && p.estimate > 0 {
+		const prefix, suffix = "user\n", "\nassistant\n"
+		if p.estimate < tokenkit.Estimate(p.model, prefix+suffix) {
+			p.shortTextTokens = p.estimate
+			p.estimate = tokenkit.Estimate(p.model, prefix+p.pending.String()+suffix)
+		}
+	}
 	p.pending.Reset()
 	p.digest = nil
 	r.cache = p
@@ -111,7 +124,9 @@ func (p *prefixCache) block(role string, block any, ttl string) error {
 		p.pending.WriteString(b.Get("text").Str)
 	case b.Get("type").Str == "image" || b.Get("source.type").Str == "base64":
 		// Do not count encoded media bytes as text.
+		p.nonText = true
 	default:
+		p.nonText = true
 		p.pending.Write(raw)
 	}
 	// Automatic checkpoints move as the conversation grows. Probe the
@@ -215,14 +230,28 @@ func (r *Response) ClientUsage(event string, data []byte) []byte {
 		path = "message.usage"
 	}
 	usage := ojson.GetBytesNoCopy(data, path)
+	if noCache && r.read+r.written == 0 && !usage.Get("iterations").Exists() {
+		// Never infer an input count on an output-only delta. Patch just
+		// these fields so the original counters stay available for billing.
+		input := usage.Get("input_tokens").Int()
+		if p == nil || input <= 0 || input > int64(p.shortTextTokens) || r.iterations != nil || usage.Get("input_tokens_source").Exists() {
+			return data
+		}
+		out, err := ojson.SetBytes(data, path+".input_tokens", p.estimate)
+		if err != nil {
+			return data
+		}
+		out, err = ojson.SetBytes(out, path+".input_tokens_source", "local_messages_estimate")
+		if err != nil {
+			return data
+		}
+		return out
+	}
 	var fields object
 	if noCache {
 		// Deltas are cumulative and may omit counters already received
 		// at message_start. Leave an output-only delta untouched.
 		iterations := usage.Get("iterations").Array()
-		if r.read+r.written == 0 && len(iterations) == 0 {
-			return data
-		}
 		if common.UnmarshalJsonStr(usage.Raw, &fields) != nil {
 			return data
 		}
