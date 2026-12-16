@@ -59,6 +59,7 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 		if check.Check("", data) != nil {
 			return
 		}
+		data = check.ClientUsage("", data)
 		c.Header("Content-Type", "application/json")
 		if src != nil {
 			for _, name := range []string{"Request-Id", "X-Amzn-Requestid", "Retry-After"} {

@@ -61,9 +61,9 @@ func (r *requestRules) content(body ojson.Result) error {
 			return err
 		}
 	}
-	if !active && len(definitions) > 0 {
-		return errors.New("at least one tool must not be deferred")
-	}
+	// A later system block can make a deferred definition available for
+	// this turn. Check the active set after processing those changes.
+	changed := make(map[string]bool)
 	if choice := body.Get("tool_choice"); choice.Exists() {
 		if err := fields(choice, "type name disable_parallel_tool_use"); err != nil {
 			return err
@@ -73,16 +73,8 @@ func (r *requestRules) content(body ojson.Result) error {
 		}
 		switch choice.Get("type").Str {
 		case "tool", "any":
-			if !active {
-				return errors.New("tool_choice requires available tools")
-			}
 			if mode := body.Get("thinking.type").Str; mode == "enabled" || mode == "adaptive" {
 				return errors.New("thinking does not support forced tool use")
-			}
-			if choice.Get("type").Str == "tool" {
-				if _, exists := r.tools[choice.Get("name").Str]; !exists {
-					return errors.New("tool_choice requires a declared tool")
-				}
 			}
 		case "auto", "none":
 		default:
@@ -115,7 +107,7 @@ func (r *requestRules) content(body ojson.Result) error {
 		switch role {
 		case "user", "assistant":
 		case "system":
-			if i == 0 || (!r.claude5() && r.model != "claude-opus-4-8") {
+			if i == 0 {
 				return errors.New("invalid mid-conversation system message")
 			}
 			prev := messages[i-1]
@@ -131,7 +123,7 @@ func (r *requestRules) content(body ojson.Result) error {
 			if role != "system" || !r.betas["mid-conversation-output-config-2026-07-01"] || fields(config, "effort") != nil || config.Get("effort").Str == "" {
 				return errors.New("invalid per-turn effort")
 			}
-			if err := r.effort(config.Get("effort")); err != nil {
+			if err := validateEffort(config.Get("effort")); err != nil {
 				return err
 			}
 			if content.IsArray() && len(content.Array()) == 0 {
@@ -153,12 +145,36 @@ func (r *requestRules) content(body ojson.Result) error {
 			if err := r.block(role, block); err != nil {
 				return err
 			}
+			switch block.Get("type").Str {
+			case "tool_addition", "tool_removal":
+				name := block.Get("tool.name").Str
+				if name == "" {
+					name = block.Get("tool.definition.name").Str
+				}
+				changed[name] = block.Get("type").Str == "tool_addition"
+			}
 			last = block.Get("cache_control")
 			if block.Get("type").Str == "tool_addition" && !last.Exists() {
 				last = block.Get("tool.definition.cache_control")
 			}
 			if err := r.checkpoint(last); err != nil {
 				return err
+			}
+		}
+	}
+	for _, added := range changed {
+		active = active || added
+	}
+	if !active && len(definitions) > 0 {
+		return errors.New("at least one tool must not be deferred")
+	}
+	if choice := body.Get("tool_choice"); choice.Get("type").Str == "tool" || choice.Get("type").Str == "any" {
+		if !active {
+			return errors.New("tool_choice requires available tools")
+		}
+		if choice.Get("type").Str == "tool" {
+			if _, exists := r.tools[choice.Get("name").Str]; !exists {
+				return errors.New("tool_choice requires a declared tool")
 			}
 		}
 	}
@@ -192,7 +208,7 @@ func (r *requestRules) tool(tool ojson.Result) error {
 	case "text_editor_20250728":
 		allowed += " max_characters"
 	case "code_execution_20250825", "code_execution_20260120":
-		return errors.New("unsupported Bedrock tool type: code execution")
+		allowed += " allowed_callers"
 	}
 	if err := fields(tool, allowed); err != nil {
 		return err
@@ -218,6 +234,14 @@ func (r *requestRules) tool(tool ojson.Result) error {
 		return errors.New("invalid deferred tool")
 	}
 	switch kind {
+	case "code_execution_20250825", "code_execution_20260120":
+		if name != "code_execution" || r.codeExecution {
+			return errors.New("expected one tool named code_execution")
+		}
+		if callers := tool.Get("allowed_callers"); callers.Exists() && (!callers.IsArray() || len(callers.Array()) != 1 || callers.Get("0").Str != "direct") {
+			return errors.New("local code execution only supports direct calls")
+		}
+		r.codeExecution = true
 	case "", "custom":
 		if name == "" || tool.Get("input_schema.type").Str != "object" {
 			return errors.New("custom tools require name and object input_schema")
@@ -233,7 +257,7 @@ func (r *requestRules) tool(tool ojson.Result) error {
 			r.strict[name] = schema
 		}
 	case "tool_search_tool_regex_20251119", "tool_search_tool_bm25_20251119":
-		if r.toolSearch || strings.HasPrefix(r.model, "claude-3-") {
+		if r.toolSearch {
 			return errors.New("invalid tool search selection")
 		}
 		r.toolSearch = true
@@ -246,11 +270,10 @@ func (r *requestRules) tool(tool ojson.Result) error {
 		}
 		r.computer = true
 		beta := "computer-use-2025-11-24"
-		switch r.model {
-		case "claude-3-7-sonnet", "claude-opus-4", "claude-sonnet-4", "claude-opus-4-1", "claude-sonnet-4-5", "claude-haiku-4-5":
+		if kind == "computer_20250124" {
 			beta = "computer-use-2025-01-24"
 		}
-		if (kind == "computer_20250124") != (beta == "computer-use-2025-01-24") || !r.betas[beta] || name != "computer" {
+		if !r.betas[beta] || name != "computer" {
 			return errors.New("invalid computer tool or missing matching computer-use beta")
 		}
 		for _, key := range []string{"display_width_px", "display_height_px"} {
@@ -279,8 +302,8 @@ func (r *requestRules) tool(tool ojson.Result) error {
 				}
 			}
 		}
-		if tool.Get("name").Exists() || !r.claude5() || tool.Get("display_width_px").Exists() || tool.Get("display_height_px").Exists() {
-			return errors.New("invalid toolset for model")
+		if tool.Get("name").Exists() || tool.Get("display_width_px").Exists() || tool.Get("display_height_px").Exists() {
+			return errors.New("invalid toolset fields")
 		}
 	case "bash_20250124", "text_editor_20250728", "text_editor_20250124", "text_editor_20250429", "memory_20250818":
 		want, _, _ := strings.Cut(kind, "_")
@@ -440,6 +463,15 @@ func (r *requestRules) block(role string, block ojson.Result) error {
 		}
 		if role != "assistant" || block.Get("id").Str == "" || block.Get("name").Str == "" || !block.Get("input").IsObject() {
 			return errors.New("invalid tool use")
+		}
+	case "bash_code_execution_tool_result":
+		if !r.codeExecution || role != "assistant" || block.Get("tool_use_id").Str == "" || fields(block, "type tool_use_id content cache_control") != nil {
+			return errors.New("invalid code execution result")
+		}
+		switch block.Get("content.type").Str {
+		case "bash_code_execution_result", "bash_code_execution_tool_result_error":
+		default:
+			return errors.New("invalid code execution result type")
 		}
 	case "tool_result", "tool_search_tool_result":
 		if err := fields(block, "type tool_use_id content is_error cache_control toolset_name"); err != nil {

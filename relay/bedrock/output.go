@@ -8,7 +8,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 )
 
@@ -18,6 +17,9 @@ var sourceMarker = regexp.MustCompile(`\[\[source:([0-9]{1,8})\]\]`)
 // bytes. Keep the upstream usage used by the adaptor separate from the wire.
 func (r *Response) Normalize(data []byte) []byte {
 	if r.local == nil {
+		if r.stream {
+			return r.bufferMessage(data)
+		}
 		return data
 	}
 	var msg object
@@ -41,6 +43,15 @@ func (r *Response) Normalize(data []byte) []byte {
 	if r.err = r.local.answer(msg); r.err != nil {
 		return nil
 	}
+	if r.rules.format != nil && msg["stop_reason"] == "end_turn" {
+		for _, raw := range asBlocks(msg["content"]) {
+			b, _ := raw.(object)
+			if b["type"] == "text" {
+				s, _ := b["text"].(string)
+				b["text"] = jsonText(s)
+			}
+		}
+	}
 	if r.rules.betas["thinking-binding-controls-2026-08-01"] {
 		msg["input_transformations"] = append([]object{}, r.local.dropped...)
 	}
@@ -49,14 +60,30 @@ func (r *Response) Normalize(data []byte) []byte {
 		return nil
 	}
 	if r.stream {
-		preview := Response{model: r.model, rules: r.rules, local: r.local, signatures: map[string]bool{}}
-		if r.err = preview.message(ojson.ParseBytes(data)); r.err != nil {
-			return nil
-		}
-		r.Buffered = data
-		return nil
+		return r.bufferMessage(data)
 	}
 	return data
+}
+
+func (r *Response) bufferMessage(data []byte) []byte {
+	preview := Response{model: r.model, rules: r.rules, local: r.local, signatures: map[string]bool{}}
+	if r.err = preview.Check("", data); r.err == nil {
+		r.Buffered = data
+	}
+	return nil
+}
+
+// Accept one complete fenced JSON value. Never extract a substring from
+// prose, guess missing fields or bypass validation of the resulting object.
+func jsonText(s string) string {
+	open, body, ok := strings.Cut(strings.TrimSpace(s), "\n")
+	if !ok || (strings.TrimSpace(open) != "```json" && strings.TrimSpace(open) != "```") {
+		return s
+	}
+	if value, ok := strings.CutSuffix(body, "```"); ok {
+		return strings.TrimSpace(value)
+	}
+	return s
 }
 
 func (l *localRequest) answer(msg object) error {
@@ -113,7 +140,7 @@ func (l *localRequest) answer(msg object) error {
 	}
 	if l.nonce != "" && msg["stop_reason"] == "end_turn" {
 		var call object
-		if common.UnmarshalJsonStr(text.String(), &call) == nil && call["call"] == l.nonce {
+		if common.UnmarshalJsonStr(jsonText(text.String()), &call) == nil && call["call"] == l.nonce {
 			blocks = []any{object{"type": "tool_use", "name": call["name"], "input": call["input"], "id": "toolu_" + common.GetUUID()}}
 			hasThinking = false
 			msg["stop_reason"] = "tool_use"
@@ -123,10 +150,28 @@ func (l *localRequest) answer(msg object) error {
 	if l.compact != "" {
 		out = append(out, object{"type": "compaction", "content": l.compact})
 	}
-	if l.thinking && !hasThinking && len(blocks) > 0 && msg["stop_reason"] != "refusal" {
-		// An omitted summary binds the continuation without inventing thought text.
-		out = append(out, object{"type": "thinking", "thinking": "", "signature": l.sign("thinking", l.prefix, "")})
+	var summary string
+	if l.explain && msg["stop_reason"] == "end_turn" {
+		var reply struct {
+			Summary string `json:"public_summary"`
+			Answer  string `json:"answer"`
+		}
+		if common.UnmarshalJsonStr(jsonText(text.String()), &reply) == nil && reply.Answer != "" && reply.Summary != "" {
+			summary = reply.Summary
+			var keep []any
+			for _, item := range blocks {
+				block, _ := item.(object)
+				if block["type"] != "text" {
+					keep = append(keep, item)
+				}
+			}
+			blocks = append(keep, object{"type": "text", "text": reply.Answer})
+		}
 	}
+	if l.thinking && !hasThinking && len(blocks) > 0 && msg["stop_reason"] != "refusal" {
+		out = append(out, object{"type": "thinking", "thinking": summary, "signature": l.sign("thinking", l.prefix, summary)})
+	}
+	out = append(out, l.discovery...)
 	called := false
 	for _, item := range blocks {
 		b, ok := item.(object)
@@ -158,6 +203,14 @@ func (l *localRequest) answer(msg object) error {
 				msg["stop_reason"] = "refusal"
 				msg["content"] = []any{}
 				return nil
+			}
+			if kind := l.definitions[name]["type"]; kind == "code_execution_20250825" || kind == "code_execution_20260120" {
+				command, _ := input["command"].(string)
+				id = "srvtoolu_" + common.GetUUID()
+				out = append(out, object{"type": "server_tool_use", "id": id, "name": "bash_code_execution", "input": object{"command": command}},
+					object{"type": "bash_code_execution_tool_result", "tool_use_id": id, "content": arithmeticResult(command)})
+				msg["stop_reason"] = "pause_turn"
+				continue
 			}
 			if set, ok := l.definitions[name]["toolset_name"].(string); ok {
 				b["toolset_name"] = set
@@ -231,8 +284,10 @@ func (r *Response) Emit(write func(string, []byte) error) error {
 		}
 		return write(kind, data)
 	}
-	if err := send("message_start", object{"message": msg}); err != nil {
-		return err
+	if !r.started {
+		if err := send("message_start", object{"message": msg}); err != nil {
+			return err
+		}
 	}
 	for i, item := range blocks {
 		b, ok := item.(object)
@@ -291,7 +346,13 @@ func (r *Response) Emit(write func(string, []byte) error) error {
 			return err
 		}
 	}
-	if err := send("message_delta", object{"delta": object{"stop_reason": stop, "stop_sequence": seq}, "usage": usage}); err != nil {
+	delta := object{"stop_reason": stop, "stop_sequence": seq}
+	for _, key := range []string{"context_management", "input_transformations"} {
+		if value, ok := msg[key]; ok {
+			delta[key] = value
+		}
+	}
+	if err := send("message_delta", object{"delta": delta, "usage": usage}); err != nil {
 		return fmt.Errorf("message_delta: %w", err)
 	}
 	return send("message_stop", object{})

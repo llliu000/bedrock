@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay"
 	"github.com/QuantumNous/new-api/relay/bedrock"
+	"github.com/QuantumNous/new-api/relay/channel/claude"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
@@ -49,7 +50,11 @@ func TestBedrockClaudeRequests(t *testing.T) {
 		{"duplicate limit", `,"max_tokens":1`, "", "duplicate"},
 		{"unknown passthrough", `,"hidden_flag":true`, "", "unsupported"},
 		{"invoke model body", `,"anthropic_version":"bedrock-2023-05-31"`, "", "unsupported"},
-		{"server fallback", "", "server-side-fallback-2026-07-01", "unsupported"},
+		{"server fallback", "", "server-side-fallback-2026-07-01", ""},
+		{"server fallback default", `,"fallbacks":"default"`, "server-side-fallback-2026-07-01", ""},
+		{"fallback missing beta", `,"fallbacks":"default"`, "", "requires"},
+		{"unconfigured substitute", `,"fallbacks":[{"model":"claude-opus-5"}]`, "server-side-fallback-2026-07-01", "substitute"},
+		{"binding choices", `,"thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"invalid"}}`, "thinking-binding-controls-2026-08-01", "'error' or 'drop_block'"},
 		{"adaptive", `,"thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}}`, "thinking-binding-controls-2026-08-01", ""},
 		{"manual", `,"thinking":{"type":"enabled","budget_tokens":1024}`, "", ""},
 		{"invalid budget", `,"thinking":{"type":"enabled","budget_tokens":2048}`, "", "budget"},
@@ -62,11 +67,11 @@ func TestBedrockClaudeRequests(t *testing.T) {
 		{"client tools", `,"tools":[{"type":"memory_20250818","name":"memory"},{"type":"bash_20250124","name":"bash"},{"type":"text_editor_20250728","name":"str_replace_based_edit_tool"}]`, "", ""},
 		{"computer", `,"tools":[{"type":"computer_20251124","name":"computer","display_width_px":800,"display_height_px":600}]`, "computer-use-2025-11-24", ""},
 		{"missing computer beta", `,"tools":[{"type":"computer_20250124","name":"computer","display_width_px":800,"display_height_px":600}]`, "", "computer"},
-		{"server tool", `,"tools":[{"type":"code_execution_20260120","name":"code_execution"}]`, "", "unsupported"},
+		{"server tool", `,"tools":[{"type":"code_execution_20260120","name":"code_execution"}]`, "", ""},
 		{"invalid safeguards", `,"safeguards":{"enabled":true}`, "", "array"},
 		{"safeguards", `,"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]`, "", ""},
 		{"nested field", `,"tools":[{"type":"bash_20250124","name":"bash","probe":true}]`, "", "unsupported"},
-		{"unsupported code", `,"tools":[{"type":"code_execution_20250825","name":"code_execution"}]`, "", "unsupported"},
+		{"legacy code", `,"tools":[{"type":"code_execution_20250825","name":"code_execution"}]`, "", ""},
 		{"invalid schema", `,"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"x":{"type":"invalid"}}}}}`, "", "schema"},
 		{"remote schema", `,"output_config":{"format":{"type":"json_schema","schema":{"type":"object","$ref":"https://example.invalid/test.json"}}}`, "", "schema"},
 		{"context edit order", `,"context_management":{"edits":[{"type":"clear_tool_uses_20250919"},{"type":"clear_thinking_20251015"}]}`, "context-management-2025-06-27", "first"},
@@ -104,9 +109,11 @@ func TestBedrockOptIn(t *testing.T) {
 	c.Request.Header.Add("anthropic-beta", "unknown")
 	_, err = helper.GetAndValidateClaudeRequest(c)
 	require.ErrorContains(t, err, "anthropic-beta")
-	c, _ = messages(t, strings.Replace(body, "claude-opus-4-8", "claude-opus-4-8-typo", 1), true)
-	_, err = helper.GetAndValidateClaudeRequest(c)
-	require.ErrorContains(t, err, "model ID")
+	for _, id := range []string{"other-model", "claude-", "claude-invalid id"} {
+		c, _ = messages(t, strings.Replace(body, "claude-opus-4-8", id, 1), true)
+		_, err = helper.GetAndValidateClaudeRequest(c)
+		require.ErrorContains(t, err, "model ID")
+	}
 	c, _ = messages(t, strings.Replace(body, `"max_tokens":100`, `"max_tokens":100,"cache_control":{"type":"ephemeral"}`, 1), true)
 	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAws)
 	common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{AwsApiType: dto.AwsApiTypeMantle})
@@ -152,10 +159,15 @@ func TestBedrockContentAndCapabilities(t *testing.T) {
 		{"explicit compaction conflicting edits", "claude-opus-5-5", `{"type":"text","text":"hi"}`, `,"compaction":{"type":"summarize"},"context_management":{"edits":[{"type":"clear_thinking_20251015"}]}`, "compact-2026-09-04,context-management-2025-06-27", "cannot be combined"},
 		{"signed block position", "claude-opus-5-5", `{"type":"text","text":"hi"},{"type":"compaction","content":"summary","signature":"sig"}`, "", "compact-2026-09-04", "first"},
 		{"legacy computer", "claude-sonnet-4-5", `{"type":"text","text":"hi"}`, `,"tools":[{"type":"computer_20250124","name":"computer","display_width_px":1024,"display_height_px":768}]`, "computer-use-2025-01-24", ""},
-		{"adaptive only", "claude-opus-4-8", `{"type":"text","text":"hi"}`, `,"thinking":{"type":"enabled","budget_tokens":1024}`, "", "budget"},
-		{"manual only", "claude-haiku-4-5", `{"type":"text","text":"hi"}`, `,"thinking":{"type":"adaptive"}`, "", "adaptive"},
+		{"extended thinking on Opus", "claude-opus-4-8", `{"type":"text","text":"hi"}`, `,"thinking":{"type":"enabled","budget_tokens":1024}`, "", ""},
+		{"adaptive thinking on Haiku", "claude-haiku-4-5", `{"type":"text","text":"hi"}`, `,"thinking":{"type":"adaptive"}`, "", ""},
 		{"computer toolset", "claude-opus-5-5", `{"type":"text","text":"hi"}`, `,"tools":[{"type":"computer_toolset_20260801"}]`, "", ""},
-		{"wrong computer version", "claude-opus-4-8", `{"type":"text","text":"hi"}`, `,"tools":[{"type":"computer_20250124","name":"computer","display_width_px":100,"display_height_px":100}]`, "computer-use-2025-01-24", "computer"},
+		{"computer toolset Opus 4.8", "claude-opus-4-8", `{"type":"text","text":"hi"}`, `,"tools":[{"type":"computer_toolset_20260801","configs":{"left_click":{"enabled":true}}}]`, "", ""},
+		{"computer toolset older model", "claude-sonnet-4-6", `{"type":"text","text":"hi"}`, `,"tools":[{"type":"computer_toolset_20260801"}]`, "", ""},
+		{"explicit compaction Opus 4.8", "claude-opus-4-8", `{"type":"text","text":"hi"}`, `,"compaction":{"type":"summarize"}`, "compact-2026-09-04", ""},
+		{"explicit compaction Sonnet 4.6", "claude-sonnet-4-6", `{"type":"text","text":"hi"}`, `,"compaction":{"type":"summarize"}`, "compact-2026-09-04", ""},
+		{"legacy computer on Opus", "claude-opus-4-8", `{"type":"text","text":"hi"}`, `,"tools":[{"type":"computer_20250124","name":"computer","display_width_px":100,"display_height_px":100}]`, "computer-use-2025-01-24", ""},
+		{"wrong computer beta", "claude-opus-4-8", `{"type":"text","text":"hi"}`, `,"tools":[{"type":"computer_20250124","name":"computer","display_width_px":100,"display_height_px":100}]`, "computer-use-2025-11-24", "computer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := messages(t, `{"model":"`+tc.model+`","max_tokens":4096,"messages":[{"role":"user","content":[`+tc.block+`] }]`+tc.extra+"}", true)
@@ -171,6 +183,31 @@ func TestBedrockContentAndCapabilities(t *testing.T) {
 			if tc.beta == "compact-2026-09-04" {
 				assert.JSONEq(t, `{"type":"summarize"}`, string(request.Compaction))
 			}
+		})
+	}
+}
+
+func TestBedrockSharedClaudeCapabilities(t *testing.T) {
+	const body = `{"model":%q,"max_tokens":2048,"messages":[{"role":"user","content":"hi"},{"role":"system","content":"continue"}],
+		"thinking":{"type":"adaptive"},"output_config":{"effort":"xhigh"},"temperature":0,
+		"tools":[{"type":"computer_toolset_20260801"},{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"}],
+		"context_management":{"edits":[{"type":"compact_20260112"}]}}`
+	const compact = `{"model":%q,"max_tokens":2048,"messages":[{"role":"user","content":"hi"}],"compaction":{"type":"summarize"}}`
+	for _, id := range []string{"claude-3-5-haiku-20241022", "claude-3-7-sonnet", "claude-opus-4-8", "global.anthropic.claude-sonnet-4-6-v1:0", "claude-haiku-5-5", "claude-custom"} {
+		t.Run(id, func(t *testing.T) {
+			_, _, check, req := localMessages(t, fmt.Sprintf(body, id), "compact-2026-01-12,tool-search-tool-2025-10-19")
+			require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+			assert.Contains(t, req.GetStringSystem(), "left_click")
+			assert.Contains(t, req.GetStringSystem(), "tool_search_tool_regex")
+			assert.Contains(t, req.GetStringSystem(), "xhigh")
+			require.NotNil(t, req.Temperature)
+			assert.Zero(t, *req.Temperature)
+
+			c, w, check, req := localMessages(t, fmt.Sprintf(compact, id), "compact-2026-09-04")
+			require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+			replyText(t, c, req.Model, "summary")
+			require.NoError(t, check.Finish(&dto.Usage{}))
+			assert.Equal(t, "compaction", ojson.Parse(w.Body.String()).Get("stop_reason").Str)
 		})
 	}
 }
@@ -217,6 +254,63 @@ func TestBedrockRejectsWrongModelAfterChannelConversion(t *testing.T) {
 	}
 }
 
+func TestBedrockClaudeNativeAndFallback(t *testing.T) {
+	const beta = "structured-outputs-2025-11-13"
+	const body = `{"model":"claude-opus-4-8","max_tokens":800,"stream":true,"system":[{"type":"text","text":"contract","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"Hi"}],"thinking":{"type":"adaptive"},"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}`
+	for _, tc := range []struct {
+		firstError string
+		attempts   int
+	}{
+		{"unsupported field output_config", 2},
+		{"invalid input length", 1},
+	} {
+		t.Run(tc.firstError, func(t *testing.T) {
+			var attempts atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				var sent map[string]any
+				assert.NoError(t, common.DecodeJson(req.Body, &sent))
+				raw, err := common.Marshal(sent)
+				assert.NoError(t, err)
+				wire := ojson.ParseBytes(raw)
+				message := tc.firstError
+				if attempts.Add(1) == 1 {
+					assert.Equal(t, beta, req.Header.Get("anthropic-beta"))
+					assert.True(t, wire.Get("stream").Bool())
+					assert.Equal(t, "ephemeral", wire.Get("system.0.cache_control.type").Str)
+					assert.Equal(t, "object", wire.Get("output_config.format.schema.type").Str)
+					assert.Equal(t, "Hi", wire.Get("messages.0.content").Str)
+				} else {
+					message = "unsupported field output_config"
+					assert.Empty(t, req.Header.Get("anthropic-beta"))
+					assert.False(t, wire.Get("output_config").Exists())
+					assert.True(t, wire.Get("stream").Bool())
+					assert.Contains(t, wire.Get("system").Str, "JSON schema")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprintf(w, `{"type":"error","error":{"type":"invalid_request_error","message":%q}}`, message)
+			}))
+			defer upstream.Close()
+			c, w := messages(t, body, true)
+			c.Request.Header.Set("anthropic-beta", beta)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "claude-opus-4-8")
+			request, err := helper.GetAndValidateClaudeRequest(c)
+			require.NoError(t, err)
+			info := relaycommon.GenRelayInfoClaude(c, request)
+			apiErr := relay.ClaudeHelper(c, info)
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+			assert.Equal(t, tc.attempts, int(attempts.Load()))
+			assert.Equal(t, "below-minimum", w.Header().Get("X-New-API-Prompt-Cache"))
+			assert.Empty(t, w.Body.String())
+			assert.True(t, info.IsStream)
+			assert.Equal(t, beta, c.Request.Header.Get("anthropic-beta"))
+		})
+	}
+}
+
 func localMessages(t *testing.T, body, beta string) (*gin.Context, *httptest.ResponseRecorder, *bedrock.Response, *dto.ClaudeRequest) {
 	t.Helper()
 	c, recorder := messages(t, body, true)
@@ -243,7 +337,7 @@ func TestLocalBedrockCompaction(t *testing.T) {
 	const beta = "compact-2026-09-04"
 	c, w, check, req := localMessages(t, `{"model":"claude-opus-5-5","max_tokens":2000,"stream":true,"messages":[{"role":"user","content":"hi"}],"compaction":{"type":"summarize","instructions":"Keep names"}}`, beta)
 	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
-	assert.False(t, req.IsStream(c.Request))
+	assert.True(t, req.IsStream(c.Request))
 	assert.Empty(t, req.Compaction)
 	assert.Contains(t, req.Messages[len(req.Messages)-1].Content, "Keep names")
 	replyText(t, c, req.Model, "summary")
@@ -280,6 +374,107 @@ func TestLocalBedrockCompaction(t *testing.T) {
 	}
 }
 
+func TestBedrockLocalStreamingSummary(t *testing.T) {
+	const body = `{"model":"claude-sonnet-4-6","max_tokens":4096,"stream":true,"thinking":{"type":"adaptive","display":"summarized"},"messages":[{"role":"user","content":"2+2?"}]}`
+	c, w, check, req := localMessages(t, body, "")
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	require.True(t, req.IsStream(c.Request))
+	helper.SetEventStreamHeaders(c)
+	start := `{"type":"message_start","message":{"id":"msg_z","type":"message","model":"claude-sonnet-4-6","role":"assistant","content":[],"usage":{"input_tokens":12,"output_tokens":0}}}`
+	require.NoError(t, helper.ClaudeChunkData(c, dto.ClaudeResponse{Type: "message_start"}, start))
+	assert.True(t, w.Flushed)
+	assert.Contains(t, w.Body.String(), "msg_z")
+	events := []string{
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\"public_summary\":\"Addition\","}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\"answer\":\"4\"}"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}`,
+		`{"type":"message_stop"}`,
+	}
+	for _, event := range events {
+		kind := ojson.Parse(event).Get("type").Str
+		require.NoError(t, helper.ClaudeChunkData(c, dto.ClaudeResponse{Type: kind}, event))
+	}
+	require.NoError(t, check.Emit(func(kind string, data []byte) error {
+		return helper.ClaudeChunkData(c, dto.ClaudeResponse{Type: kind}, string(data))
+	}))
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	wire := w.Body.String()
+	assert.Equal(t, 1, strings.Count(wire, "event: message_start"))
+	assert.Equal(t, 1, strings.Count(wire, "event: message_stop"))
+	assert.Contains(t, wire, `"thinking":"Addition"`)
+	assert.Contains(t, wire, "signature_delta")
+	assert.Contains(t, wire, `"text":"4"`)
+	assert.NotContains(t, wire, "public_summary")
+}
+
+func TestBedrockLocalExecution(t *testing.T) {
+	const body = `{"model":"claude-sonnet-4-6","max_tokens":512,"messages":[{"role":"user","content":"calculate"}],"tools":[{"type":%q,"name":"code_execution"}]}`
+	for _, tc := range []struct{ version, command, expected string }{
+		{"code_execution_20250825", "echo $((6*7))", "42\n"},
+		{"code_execution_20260120", "echo $((8*(3+4)))", "56\n"},
+		{"code_execution_20260120", "echo $((4/0))", ""},
+		{"code_execution_20250825", "echo hello", ""},
+	} {
+		c, w, check, req := localMessages(t, fmt.Sprintf(body, tc.version), "")
+		require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+		nonce := regexp.MustCompile(`"call":"([^"]+)"`).FindStringSubmatch(req.GetStringSystem())
+		require.Len(t, nonce, 2)
+		replyText(t, c, req.Model, fmt.Sprintf(`{"call":%q,"name":"code_execution","input":{"command":%q}}`, nonce[1], tc.command))
+		require.NoError(t, check.Finish(&dto.Usage{}))
+		wire := ojson.Parse(w.Body.String())
+		assert.Equal(t, "pause_turn", wire.Get("stop_reason").Str)
+		assert.Equal(t, "bash_code_execution", wire.Get("content.0.name").Str)
+		assert.Equal(t, wire.Get("content.0.id").Str, wire.Get("content.1.tool_use_id").Str)
+		if tc.expected == "" {
+			assert.Equal(t, "unavailable", wire.Get("content.1.content.error_code").Str)
+		} else {
+			assert.Equal(t, tc.expected, wire.Get("content.1.content.stdout").Str)
+			assert.Equal(t, "0", wire.Get("content.1.content.return_code").Raw)
+		}
+	}
+}
+
+func TestBedrockDefaultFallback(t *testing.T) {
+	c, w, check, req := localMessages(t, `{"model":"claude-haiku-4-5","max_tokens":50,"messages":[{"role":"user","content":"question"}],"fallbacks":"default"}`, "server-side-fallback-2026-07-01")
+	require.False(t, check.CanRelayMessages(req))
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	service.IOCopyBytesGracefully(c, nil, []byte(`{"id":"msg_1","type":"message","model":"claude-haiku-4-5","role":"assistant","content":[],"stop_reason":"refusal","usage":{"input_tokens":7,"output_tokens":0}}`))
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	assert.Equal(t, "refusal", ojson.Parse(w.Body.String()).Get("stop_reason").Str)
+}
+
+func TestBedrockNativeFirstEvent(t *testing.T) {
+	c, w, check, req := localMessages(t, fmt.Sprintf(`{"model":"claude-opus-4-8","max_tokens":512,"stream":true,"cache_control":{"type":"ephemeral"},"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":%q}]}`, strings.Repeat("continue ", 500)), "")
+	require.True(t, check.CanRelayMessages(req))
+	require.NoError(t, check.CachePrefixes())
+	assert.NotEqual(t, "below-minimum", check.LocalCacheStatus())
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, req.Model)
+	info := relaycommon.GenRelayInfoClaude(c, req)
+	info.InitChannelMeta(c)
+	helper.SetEventStreamHeaders(c)
+	stream := claude.NewStream(c, info)
+	start := `{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-4-8","type":"message","role":"assistant","content":[],"usage":{"input_tokens":7,"output_tokens":0,"cache_read_input_tokens":2048,"cache_creation_input_tokens":1024}}}`
+	require.Nil(t, stream.HandleData(c, info, start))
+	assert.True(t, w.Flushed)
+	assert.Contains(t, w.Body.String(), "event: message_start")
+	assert.Contains(t, w.Body.String(), `"cache_read_input_tokens":2048`)
+	assert.Contains(t, w.Body.String(), `"cache_creation_input_tokens":1024`)
+	assert.Contains(t, w.Body.String(), `"input_tokens":7`)
+	assert.NotContains(t, w.Body.String(), "local_prefix_estimate")
+	assert.NotContains(t, w.Body.String(), "text_delta")
+}
+
+func TestBedrockFencedJSON(t *testing.T) {
+	c, w, check, req := localMessages(t, `{"model":"claude-opus-4-8","max_tokens":512,"messages":[{"role":"user","content":"answer"}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object","required":["answer"],"properties":{"answer":{"type":"integer"}}}}}}`, "")
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	replyText(t, c, req.Model, "```json\n{\"answer\":42}\n```")
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	assert.JSONEq(t, `{"answer":42}`, ojson.Parse(w.Body.String()).Get("content.0.text").Str)
+}
+
 func TestLocalBedrockTools(t *testing.T) {
 	const tools = `"tools":[{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"},{"name":"find_city","input_schema":{"type":"object"},"defer_loading":true}]`
 	const beta = "tool-search-tool-2025-10-19"
@@ -303,6 +498,34 @@ func TestLocalBedrockTools(t *testing.T) {
 	require.NoError(t, check.Finish(&dto.Usage{}))
 	assert.Equal(t, "refusal", ojson.Parse(w.Body.String()).Get("stop_reason").Str)
 	assert.NotContains(t, w.Body.String(), "find_city")
+}
+
+func TestLocalBedrockNamedSearch(t *testing.T) {
+	c, w, check, req := localMessages(t, `{"model":"claude-opus-4-8","max_tokens":512,"messages":[{"role":"user","content":"use get_forecast in Paris"}],"tools":[{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"},{"name":"get_forecast","defer_loading":true,"input_schema":{"type":"object"}},{"name":"other_action","defer_loading":true,"input_schema":{"type":"object"}}]}`, "tool-search-tool-2025-10-19")
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	assert.Contains(t, req.GetStringSystem(), "get_forecast")
+	assert.NotContains(t, req.GetStringSystem(), "other_action")
+	nonce := regexp.MustCompile(`"call":"([^"]+)"`).FindStringSubmatch(req.GetStringSystem())
+	require.Len(t, nonce, 2)
+	replyText(t, c, req.Model, fmt.Sprintf(`{"call":%q,"name":"get_forecast","input":{"city":"Paris"}}`, nonce[1]))
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	wire := ojson.Parse(w.Body.String())
+	assert.Equal(t, "server_tool_use", wire.Get("content.0.type").Str)
+	assert.Equal(t, wire.Get("content.0.id").Str, wire.Get("content.1.tool_use_id").Str)
+	assert.Equal(t, "get_forecast", wire.Get("content.1.content.tool_references.0.tool_name").Str)
+	assert.Equal(t, "Paris", wire.Get("content.2.input.city").Str)
+	assert.Equal(t, "tool_use", wire.Get("stop_reason").Str)
+}
+
+func TestLocalBedrockDeferredAddition(t *testing.T) {
+	c, w, check, req := localMessages(t, `{"model":"claude-opus-4-8","max_tokens":512,"messages":[{"role":"user","content":"get forecast"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_reference","name":"get_forecast"}}]}],"tools":[{"name":"get_forecast","defer_loading":true,"input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"get_forecast"}}`, "mid-conversation-tool-changes-2026-07-01")
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	assert.Contains(t, req.GetStringSystem(), "get_forecast")
+	nonce := regexp.MustCompile(`"call":"([^"]+)"`).FindStringSubmatch(req.GetStringSystem())
+	require.Len(t, nonce, 2)
+	replyText(t, c, req.Model, fmt.Sprintf(`{"call":%q,"name":"get_forecast","input":{"city":"Paris"}}`, nonce[1]))
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	assert.Equal(t, "get_forecast", ojson.Parse(w.Body.String()).Get("content.0.name").Str)
 }
 
 func TestLocalBedrockInvalidStructuredStream(t *testing.T) {
@@ -376,25 +599,35 @@ func TestLocalBedrockThinkingBinding(t *testing.T) {
 }
 
 func TestLocalBedrockPrefixCache(t *testing.T) {
-	const body = `{"model":"claude-sonnet-4-6","max_tokens":2048,"messages":[{"role":"user","content":%q}],"cache_control":{"type":"ephemeral"}}`
-	long := common.GetUUID() + strings.Repeat("the quick brown fox ", 500)
+	const body = `{"model":%q,"max_tokens":2048,"messages":[{"role":"user","content":%q}],"cache_control":{"type":"ephemeral"}}`
+	long := common.GetUUID() + strings.Repeat("the quick brown fox ", 150)
 	for _, tc := range []struct {
-		user         int
-		text, status string
+		user                int
+		model, text, status string
 	}{
-		{42, "short", "below-minimum"},
-		{42, long, "write"},
-		{42, long, "hit"},
-		{43, long, "write"},
+		{42, "claude-sonnet-4-6", "short", "below-minimum"},
+		{42, "claude-sonnet-4-6", long, "write"},
+		{42, "claude-sonnet-4-6", long, "hit"},
+		{43, "claude-sonnet-4-6", long, "write"},
+		{42, "claude-opus-4-6", long, "write"},
+		{42, "claude-opus-4-6", long, "hit"},
+		{42, "claude-haiku-5-5", long, "write"},
 	} {
-		c, w, check, req := localMessages(t, fmt.Sprintf(body, tc.text), "")
+		c, w, check, req := localMessages(t, fmt.Sprintf(body, tc.model, tc.text), "")
 		check.Observe(tc.user, 77, time.Now())
 		require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
 		assert.Equal(t, tc.status, check.LocalCacheStatus())
 		replyText(t, c, req.Model, "result")
 		require.NoError(t, check.Finish(&dto.Usage{}))
 		assert.Equal(t, tc.status, check.Diagnostics()["local_cache_status"])
-		assert.Equal(t, int64(30), ojson.Parse(w.Body.String()).Get("usage.input_tokens").Int())
+		wire := ojson.Parse(w.Body.String()).Get("usage")
+		assert.Equal(t, int64(30), wire.Get("input_tokens").Int()+wire.Get("cache_read_input_tokens").Int()+wire.Get("cache_creation_input_tokens").Int())
+		if tc.status == "hit" {
+			assert.Equal(t, int64(30), wire.Get("cache_read_input_tokens").Int())
+		}
+		if tc.status == "write" {
+			assert.Equal(t, int64(30), wire.Get("cache_creation_input_tokens").Int())
+		}
 		assert.Equal(t, false, check.Diagnostics()["cache_hit"])
 	}
 	_, _, next, req := localMessages(t, fmt.Sprintf(`{"model":"claude-sonnet-4-6","max_tokens":2048,"messages":[{"role":"user","content":%q},{"role":"assistant","content":"result"},{"role":"user","content":"continue"}],"cache_control":{"type":"ephemeral"}}`, long), "")

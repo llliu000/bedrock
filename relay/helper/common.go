@@ -224,7 +224,8 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 		common.SysError(common.LogText("error marshalling stream response: %s", err.Error()))
 	} else {
 		if check := bedrock.Current(c); check != nil && resp.Type != "error" {
-			if err := check.Check(resp.Type, jsonData); err != nil {
+			jsonData, err = check.StreamEvent(resp.Type, jsonData)
+			if err != nil || jsonData == nil {
 				return err
 			}
 		}
@@ -237,9 +238,11 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 
 func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) error {
 	if check := bedrock.Current(c); check != nil {
-		if err := check.Check(resp.Type, common.StringToByteSlice(data)); err != nil {
+		wire, err := check.StreamEvent(resp.Type, common.StringToByteSlice(data))
+		if err != nil || wire == nil {
 			return err
 		}
+		data = string(wire)
 	}
 	return writeStreamEvent(c, resp.Type, data)
 }

@@ -50,6 +50,7 @@ type requestRules struct {
 	computer           bool
 	compactEdit        bool
 	toolSearch         bool
+	codeExecution      bool
 	model              string
 	betas              map[string]bool
 	tools              map[string]bool
@@ -59,10 +60,7 @@ type requestRules struct {
 	citations          bool
 }
 
-func (r *requestRules) claude5() bool {
-	_, version, ok := strings.Cut(strings.TrimPrefix(r.model, "claude-"), "-")
-	return ok && (version == "5" || strings.HasPrefix(version, "5-"))
-}
+const fallbackBeta = "server-side-fallback-2026-07-01"
 
 // Validate the original object as well as the DTO. Unknown or duplicate
 // fields would otherwise disappear on conversion but survive passthrough.
@@ -91,7 +89,7 @@ func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest, readPDF func([]byte
 	if !body.IsObject() || !ojson.ValidBytes(raw) {
 		return errors.New("expected a JSON object")
 	}
-	if err = fields(body, "model messages system max_tokens stream temperature top_p top_k stop_sequences metadata tools tool_choice cache_control thinking output_config output_format context_management compaction safeguards"); err != nil {
+	if err = fields(body, "model messages system max_tokens stream temperature top_p top_k stop_sequences metadata tools tool_choice cache_control thinking output_config output_format context_management compaction safeguards fallbacks"); err != nil {
 		return err
 	}
 	if req.MaxTokens == nil || *req.MaxTokens == 0 {
@@ -109,12 +107,9 @@ func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest, readPDF func([]byte
 	if base, _, ok, err := reasoning.ParseClaudeModelSuffix(req.Model, true); ok && err == nil {
 		rules.model = modelID(base)
 	}
-	switch rules.model {
-	case "claude-3-7-sonnet", "claude-opus-4", "claude-sonnet-4", "claude-opus-4-1",
-		"claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8",
-		"claude-opus-5", "claude-sonnet-5", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
-		"claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2":
-	default:
+	// The compatibility surface is shared by the whole Claude family.
+	// Channel routing determines which individual model IDs are available.
+	if id, ok := strings.CutPrefix(rules.model, "claude-"); !ok || id == "" || strings.ContainsAny(id, " \t\r\n") {
 		return errors.New("unsupported Claude model ID")
 	}
 	if metadata := body.Get("metadata"); metadata.Exists() {
@@ -129,7 +124,7 @@ func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest, readPDF func([]byte
 		for part := range strings.SplitSeq(line, ",") {
 			beta := strings.TrimSpace(part)
 			switch beta {
-			case "context-management-2025-06-27", "compact-2026-01-12", "compact-2026-09-04", "thinking-binding-controls-2026-08-01",
+			case fallbackBeta, "context-management-2025-06-27", "compact-2026-01-12", "compact-2026-09-04", "thinking-binding-controls-2026-08-01",
 				"mid-conversation-tool-changes-2026-07-01", "mid-conversation-output-config-2026-07-01", "inline-tools-2026-09-15",
 				"prompt-caching-2024-07-31", "extended-cache-ttl-2025-04-11", "structured-outputs-2025-11-13",
 				"tool-search-tool-2025-10-19", "fine-grained-tool-streaming-2025-05-14", "computer-use-2025-11-24", "computer-use-2025-01-24",
@@ -138,6 +133,16 @@ func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest, readPDF func([]byte
 			default:
 				return errors.New("unsupported anthropic-beta value for Bedrock Messages")
 			}
+		}
+	}
+	// With no configured substitute the SDK's default policy retains the
+	// original response, including refusal. Don't reroute to unpriced models.
+	if value := body.Get("fallbacks"); value.Exists() {
+		if !rules.betas[fallbackBeta] {
+			return errors.New("fallbacks requires the server-side-fallback-2026-07-01 beta")
+		}
+		if value.Str != "default" && !(value.IsArray() && len(value.Array()) == 0) {
+			return errors.New("fallbacks must be 'default' or an empty list; no substitute models are configured")
 		}
 	}
 	if err = rules.generation(body, req); err != nil {
@@ -175,16 +180,8 @@ func fields(obj ojson.Result, allowed string) error {
 }
 
 func (r *requestRules) generation(body ojson.Result, req *dto.ClaudeRequest) error {
-	adaptiveOnly := r.claude5() || r.model == "claude-opus-4-7" || r.model == "claude-opus-4-8"
-	adaptive := adaptiveOnly || r.model == "claude-sonnet-4-6" || r.model == "claude-opus-4-6"
-	if adaptiveOnly && (req.Temperature != nil || req.TopP != nil || req.TopK != nil) {
-		return errors.New("sampling parameters are not supported by this model")
-	}
 	if req.Temperature != nil && (*req.Temperature < 0 || *req.Temperature > 1) || req.TopP != nil && (*req.TopP < 0 || *req.TopP > 1) || req.TopK != nil && *req.TopK < 0 {
 		return errors.New("invalid sampling parameter")
-	}
-	if req.Temperature != nil && req.TopP != nil && !strings.HasPrefix(r.model, "claude-3-") {
-		return errors.New("set either temperature or top_p")
 	}
 	config := body.Get("output_config")
 	if config.Exists() {
@@ -192,8 +189,7 @@ func (r *requestRules) generation(body ojson.Result, req *dto.ClaudeRequest) err
 			return err
 		}
 	}
-	effort := config.Get("effort")
-	if err := r.effort(effort); err != nil {
+	if err := validateEffort(config.Get("effort")); err != nil {
 		return err
 	}
 	if thinking := body.Get("thinking"); thinking.Exists() {
@@ -205,25 +201,15 @@ func (r *requestRules) generation(body ojson.Result, req *dto.ClaudeRequest) err
 			return errors.New("budget_tokens requires enabled thinking")
 		}
 		switch mode {
-		case "adaptive":
-			if !adaptive {
-				return errors.New("adaptive thinking is not supported by this model")
-			}
+		case "adaptive", "between_tools", "disabled":
 		case "enabled":
 			budget := req.Thinking.BudgetTokens
 			interleaved := r.betas["interleaved-thinking-2025-05-14"] && len(body.Get("tools").Array()) > 0
-			if adaptiveOnly || budget == nil || *budget < 1024 || (!interleaved && uint(*budget) >= *req.MaxTokens) {
-				return errors.New("invalid extended thinking budget or model")
+			if budget == nil || *budget < 1024 || (!interleaved && uint(*budget) >= *req.MaxTokens) {
+				return errors.New("invalid extended thinking budget")
 			}
 			if req.Temperature != nil && *req.Temperature != 1 || req.TopK != nil || req.TopP != nil && *req.TopP < 0.95 {
 				return errors.New("invalid sampling parameters for extended thinking")
-			}
-		case "between_tools", "disabled":
-			if (r.model == "claude-sonnet-5-5" || r.model == "claude-opus-5" || r.model == "claude-haiku-5-5") && (effort.Str == "max" || effort.Str == "xhigh") {
-				return errors.New("effort must not exceed high with thinking disabled")
-			}
-			if (mode == "between_tools") != (r.model == "claude-sonnet-5-5") || strings.HasPrefix(r.model, "claude-fable-") || strings.HasPrefix(r.model, "claude-mythos-") || r.model == "claude-opus-5-5" {
-				return errors.New("thinking cannot be disabled on this model")
 			}
 		default:
 			return errors.New("invalid thinking.type")
@@ -238,7 +224,7 @@ func (r *requestRules) generation(body ojson.Result, req *dto.ClaudeRequest) err
 			switch binding.Get("prefix_mismatch_behavior").Raw {
 			case "", "null", "\"error\"", "\"drop_block\"":
 			default:
-				return errors.New("invalid prefix_mismatch_behavior")
+				return errors.New("thinking.block_binding.prefix_mismatch_behavior must be 'error' or 'drop_block'")
 			}
 		}
 	}
@@ -260,7 +246,7 @@ func (r *requestRules) generation(body ojson.Result, req *dto.ClaudeRequest) err
 		r.format = schema
 	}
 	if management := body.Get("context_management"); management.Exists() {
-		if err := r.contextManagement(management, adaptive); err != nil {
+		if err := r.contextManagement(management); err != nil {
 			return err
 		}
 	}
@@ -270,8 +256,11 @@ func (r *requestRules) generation(body ojson.Result, req *dto.ClaudeRequest) err
 		if body.Get("context_management").Exists() || body.Get("stop_sequences").Exists() || format.Exists() || choice == "tool" || choice == "any" {
 			return errors.New("compaction cannot be combined with context_management, stop_sequences, structured output or forced tool choice")
 		}
-		if !r.betas["compact-2026-09-04"] || !strings.HasSuffix(r.model, "-5-5") || compact.Get("type").Str != "summarize" || fields(compact, "type instructions") != nil {
-			return errors.New("unsupported compaction request, model or beta")
+		if !r.betas["compact-2026-09-04"] {
+			return errors.New("compaction requires the compact-2026-09-04 beta")
+		}
+		if compact.Get("type").Str != "summarize" || fields(compact, "type instructions") != nil {
+			return errors.New("compaction.type must be 'summarize' with optional instructions")
 		}
 		if instructions := compact.Get("instructions"); instructions.Exists() && instructions.Type != ojson.String {
 			return errors.New("compaction.instructions must be a string")
@@ -290,17 +279,14 @@ func (r *requestRules) generation(body ojson.Result, req *dto.ClaudeRequest) err
 	return nil
 }
 
-func (r *requestRules) effort(value ojson.Result) error {
+func validateEffort(value ojson.Result) error {
 	if !value.Exists() {
 		return nil
 	}
 	switch value.Str {
 	case "low", "medium", "high", "xhigh", "max":
-		if string(reasoning.ClaudeEffort(r.model, reasoning.Effort(value.Str))) != value.Str {
-			return errors.New("unsupported output_config.effort for model")
-		}
 		return nil
 	default:
-		return errors.New("invalid output_config.effort")
+		return errors.New("unsupported output_config.effort value, expected 'low', 'medium', 'high', 'xhigh' or 'max'")
 	}
 }

@@ -19,9 +19,10 @@ type object = map[string]any
 // State is per attempt. Never store reduced messages, tool permissions or
 // generated output on the original request shared by retries.
 type localRequest struct {
+	explain                    bool
+	discovery                  []any
 	autoCompact                bool
 	instructions               string
-	cache                      prefixCache
 	thinking, omitThinking     bool
 	scope, prefix              string
 	summary, explicit, guarded bool
@@ -58,6 +59,43 @@ func (l *localRequest) verify(sig, kind, prefix, value string) bool {
 	}
 	want := common.GenerateHMAC("bedrock-local-v1\x00" + l.scope + "\x00" + kind + "\x00" + nonce + "\x00" + prefix + "\x00" + value)
 	return hmac.Equal([]byte(tag), []byte(want))
+}
+
+// CanRelayMessages keeps native cache checkpoints, structured outputs and
+// streaming intact. Gateway signatures and local edits must stay local.
+func (r *Response) CanRelayMessages(req *dto.ClaudeRequest) bool {
+	if r.rules == nil || r.rules.explicitCompaction || len(req.ContextManagement) != 0 ||
+		len(req.Safeguards) != 0 || r.rules.betas["thinking-binding-controls-2026-08-01"] ||
+		r.rules.toolSearch || r.rules.computer || r.rules.codeExecution || r.rules.betas[fallbackBeta] {
+		return false
+	}
+	for _, msg := range req.Messages {
+		if msg.Role == "system" {
+			return false
+		}
+		for _, raw := range asBlocks(msg.Content) {
+			b, _ := raw.(object)
+			switch b["type"] {
+			case "text", "image":
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ExtensionRejected runs only for a pre-output HTTP 400. Never retry an
+// unrelated client error, a 5xx or a delivered response.
+func (r *Response) ExtensionRejected(message string) bool {
+	m := strings.ToLower(message)
+	req := r.rules.request
+	return r.rules.breakpoints > 0 && (strings.Contains(m, "cache_control") || strings.Contains(m, "prompt-caching")) ||
+		len(req.GetTools()) > 0 && strings.Contains(m, "tool") ||
+		req.Thinking != nil && strings.Contains(m, "thinking") ||
+		(len(req.OutputConfig) > 0 || len(req.OutputFormat) > 0) &&
+			(strings.Contains(m, "output_config") || strings.Contains(m, "output_format") || strings.Contains(m, "structured-outputs") || strings.Contains(m, "effort")) ||
+		len(r.rules.betas) > 0 && strings.Contains(m, "anthropic-beta")
 }
 
 // Prepare lowers extensions to one ordinary inference call. The upstream
@@ -182,7 +220,6 @@ func (r *Response) Prepare(req *dto.ClaudeRequest, estimate int, readPDF func([]
 		if req.Thinking != nil && (req.Thinking.Type == "enabled" || req.Thinking.Type == "adaptive") {
 			l.thinking = true
 			l.omitThinking = req.Thinking.Display == "omitted"
-			system.WriteString("\nCheck the answer carefully before responding. Return only the final answer.")
 		}
 		if effort := ojson.ParseBytes(req.OutputConfig).Get("effort").Str; effort != "" {
 			system.WriteString("\nUse " + effort + " effort.")
@@ -197,14 +234,28 @@ func (r *Response) Prepare(req *dto.ClaudeRequest, estimate int, readPDF func([]
 		if len(l.citations) > 0 {
 			system.WriteString("\nCite supporting passages with [[source:N]] immediately after each claim. Use only the numbered sources provided.")
 		}
+		if l.search != "" {
+			for i := len(messages) - 1; i >= 0; i-- {
+				if messages[i].Role != "user" {
+					continue
+				}
+				text, _ := messages[i].Content.(string)
+				if err := l.discoverNamedTool(text, req.ToolChoice); err != nil {
+					return err
+				}
+				break
+			}
+		}
 		if err := l.toolInstructions(&system, req.ToolChoice); err != nil {
 			return err
 		}
+		if l.thinking && !l.omitThinking && r.rules.format == nil && len(l.citations) == 0 && l.nonce == "" && (!r.stream || req.Thinking.Display == "summarized") {
+			l.explain = true
+			system.WriteString("\nReturn a JSON object with two strings, public_summary and answer. Give one short user-facing explanation of the facts supporting your answer. Do not include private reasoning. Put the full final response in answer.")
+		}
 	}
-	// Some endpoints only implement a non-streaming text response. Generate
-	// complete blocks before exposing a tool call, signature or strict object.
-	if l.summary || l.compact != "" || l.guarded || len(l.citations) > 0 || l.nonce != "" || r.rules.format != nil || req.Thinking != nil || len(l.applied) > 0 || r.rules.betas["thinking-binding-controls-2026-08-01"] {
-		req.Stream = common.GetPointer(false)
+	if r.stream && (l.summary || l.explain || l.compact != "" || l.guarded && len(l.definitions) > 0 || len(l.citations) > 0 || l.nonce != "" || r.rules.format != nil || len(l.applied) > 0 || r.rules.betas["thinking-binding-controls-2026-08-01"]) {
+		r.collect = &localStream{source: Response{stream: true, model: r.model, blocks: make(map[int]*streamBlock), signatures: make(map[string]bool)}}
 	}
 	req.Messages = messages
 	req.System = nil
@@ -214,10 +265,7 @@ func (r *Response) Prepare(req *dto.ClaudeRequest, estimate int, readPDF func([]
 	req.Safeguards, req.CacheControl, req.ContextManagement, req.Compaction = nil, nil, nil, nil
 	req.Tools, req.ToolChoice, req.Thinking, req.OutputConfig, req.OutputFormat = nil, nil, nil, nil, nil
 	req.Metadata = nil
-	if r.rules.breakpoints > 0 {
-		return r.cachePrefixes()
-	}
-	return nil
+	return r.CachePrefixes()
 }
 
 func asBlocks(content any) []any {
@@ -272,7 +320,7 @@ func (l *localRequest) content(content any) (any, error) {
 				return nil, err
 			}
 			continue
-		case "tool_result", "tool_search_tool_result":
+		case "tool_result", "tool_search_tool_result", "bash_code_execution_tool_result":
 			body := b["content"]
 			if result, ok := body.(object); ok && result["type"] == "tool_search_tool_search_result" {
 				body = result["tool_references"]

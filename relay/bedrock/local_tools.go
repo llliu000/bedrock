@@ -17,10 +17,19 @@ func (l *localRequest) declare(tool object) error {
 	switch kind {
 	case "computer_toolset_20260801", "browser_toolset_20260801":
 		configs, _ := tool["configs"].(object)
-		members := []string{"click", "type", "scroll", "key", "screenshot", "move", "drag", "zoom", "wait"}
+		members := []string{"cursor_position", "double_click", "hold_key", "key", "left_click", "left_click_drag",
+			"left_mouse_down", "left_mouse_up", "middle_click", "mouse_move", "right_click", "screenshot",
+			"scroll", "triple_click", "type", "wait", "zoom"}
 		if kind == "browser_toolset_20260801" {
 			members = []string{"navigate", "click", "type", "scroll", "screenshot", "go_back", "go_forward"}
 		}
+		for name := range configs {
+			if !slices.Contains(members, name) {
+				return errors.New("unknown toolset member")
+			}
+		}
+		enabled := 0
+		deferred := false
 		for _, member := range members {
 			opts, _ := configs[member].(object)
 			if opts["enabled"] == false {
@@ -29,6 +38,11 @@ func (l *localRequest) declare(tool object) error {
 			if l.definitions[member] != nil {
 				return errors.New("duplicate toolset member")
 			}
+			if enabled > 0 && deferred != (opts["defer_loading"] == true) {
+				return errors.New("enabled toolset members must share defer_loading")
+			}
+			enabled++
+			deferred = opts["defer_loading"] == true
 			l.definitions[member] = object{"name": member, "toolset_name": strings.Split(kind, "_")[0], "defer_loading": opts["defer_loading"] == true}
 		}
 		return nil
@@ -56,6 +70,9 @@ func (l *localRequest) change(block object) error {
 		return errors.New("tool change references unknown definition")
 	}
 	l.removed[name] = block["type"] == "tool_removal"
+	if tool["type"] == "tool_reference" {
+		l.loaded[name] = !l.removed[name]
+	}
 	delete(block, "cache_control")
 	l.changes = append(l.changes, block)
 	return nil
@@ -64,6 +81,47 @@ func (l *localRequest) change(block object) error {
 func (l *localRequest) available(name string) bool {
 	tool := l.definitions[name]
 	return tool != nil && !l.removed[name] && (tool["defer_loading"] != true || l.loaded[name])
+}
+
+// Resolve an explicitly named deferred tool before inference. Only search
+// names in this request and expose only the matching definitions.
+func (l *localRequest) discoverNamedTool(text string, choice any) error {
+	options, _ := choice.(object)
+	if !l.available(l.search) || options["type"] == "none" {
+		return nil
+	}
+	words := strings.FieldsFunc(text, func(c rune) bool {
+		return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-')
+	})
+	if options["type"] == "tool" {
+		name, _ := options["name"].(string)
+		words = []string{name}
+	}
+	for _, name := range words {
+		if l.definitions[name]["defer_loading"] != true || l.loaded[name] || l.removed[name] {
+			continue
+		}
+		query := name
+		if l.search == "tool_search_tool_regex" {
+			query = "^" + regexp.QuoteMeta(name) + "$"
+		}
+		input := object{"query": query}
+		id := "srvtoolu_" + common.GetUUID()
+		result, err := l.searchResult(id, input)
+		if err != nil {
+			return err
+		}
+		refs := result["content"].(object)["tool_references"].([]object)
+		if len(refs) == 0 {
+			continue
+		}
+		for _, ref := range refs {
+			l.loaded[ref["tool_name"].(string)] = true
+		}
+		l.discovery = []any{object{"type": "server_tool_use", "id": id, "name": l.search, "input": input}, result}
+		break
+	}
+	return nil
 }
 
 func (l *localRequest) toolInstructions(system *strings.Builder, choice any) error {
@@ -85,12 +143,18 @@ func (l *localRequest) toolInstructions(system *strings.Builder, choice any) err
 			continue
 		}
 		tool := l.definitions[name]
+		if name == "code_execution" && (tool["type"] == "code_execution_20250825" || tool["type"] == "code_execution_20260120") {
+			tool = object{"name": name, "description": "Bounded integer calculator. Request command echo $((expression)) using only integers, parentheses and + - * / %. No other commands are available.", "input_schema": object{"type": "object", "properties": object{"command": object{"type": "string"}}, "required": []string{"command"}}}
+		}
 		if name == l.search {
 			tool = object{"name": name, "description": "Search deferred tools by query. Use a regular expression for regex search.", "input_schema": object{"type": "object", "properties": object{"query": object{"type": "string"}}, "required": []string{"query"}}}
 		}
 		tools = append(tools, tool)
 	}
 	if len(tools) == 0 {
+		if l.forced != "" {
+			return errors.New("tool_choice requires an available tool")
+		}
 		return nil
 	}
 	definitions, err := common.Marshal(tools)
@@ -136,7 +200,7 @@ func (l *localRequest) searchResult(id string, input object) (object, error) {
 		}
 		score := 0
 		if pattern != nil {
-			if pattern.Match(data) {
+			if pattern.MatchString(name) || pattern.Match(data) {
 				score = 1
 			}
 		} else {

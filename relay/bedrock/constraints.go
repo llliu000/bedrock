@@ -88,7 +88,7 @@ func (r *requestRules) schemaLimits(value any, depth int) error {
 	return nil
 }
 
-func (r *requestRules) contextManagement(management ojson.Result, adaptive bool) error {
+func (r *requestRules) contextManagement(management ojson.Result) error {
 	if fields(management, "edits") != nil || !management.Get("edits").IsArray() {
 		return errors.New("context_management.edits must be an array")
 	}
@@ -138,8 +138,8 @@ func (r *requestRules) contextManagement(management ojson.Result, adaptive bool)
 				}
 			}
 		case "compact_20260112":
-			if !adaptive || !r.betas["compact-2026-01-12"] {
-				return errors.New("unsupported compaction model or missing beta")
+			if !r.betas["compact-2026-01-12"] {
+				return errors.New("compaction edit requires the compact-2026-01-12 beta")
 			}
 			if err := fields(edit, "type trigger pause_after_compaction instructions"); err != nil {
 				return err

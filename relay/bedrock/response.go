@@ -17,6 +17,8 @@ import (
 // payload, so native Claude, AWS and translated streams obey the same rules.
 type Response struct {
 	observations
+	collect                 *localStream
+	cache                   *prefixCache
 	local                   *localRequest
 	Buffered                []byte
 	rules                   *requestRules
@@ -26,6 +28,7 @@ type Response struct {
 	blocks                  map[int]*streamBlock
 	structuredText          strings.Builder
 	compactionSeen          bool
+	executionID             string
 	signatures              map[string]bool
 	next                    int
 	err                     error
@@ -149,6 +152,13 @@ func (r *Response) block(block ojson.Result) (*streamBlock, error) {
 		if name == "" || block.Get("id").Str == "" || !block.Get("input").IsObject() {
 			return nil, errors.New("invalid response tool use")
 		}
+		if b.kind == "server_tool_use" && name == "bash_code_execution" {
+			if r.rules == nil || !r.rules.codeExecution || r.local == nil || r.local.guarded || !r.local.available("code_execution") || r.executionID != "" {
+				return nil, errors.New("unexpected local execution")
+			}
+			r.executionID = block.Get("id").Str
+			break
+		}
 		if l := r.local; l != nil && (l.nonce == "" || !l.available(name) || l.guarded && name != l.search) {
 			return nil, errors.New("unavailable tool requested by upstream")
 		}
@@ -163,6 +173,11 @@ func (r *Response) block(block ojson.Result) (*streamBlock, error) {
 				}
 			}
 		}
+	case "bash_code_execution_tool_result":
+		if r.executionID == "" || block.Get("tool_use_id").Str != r.executionID {
+			return nil, errors.New("unmatched local execution result")
+		}
+		r.executionID = ""
 	case "tool_search_tool_result":
 		if r.rules == nil || !r.rules.toolSearch || block.Get("tool_use_id").Str == "" {
 			return nil, errors.New("unexpected tool search result")
@@ -192,6 +207,9 @@ func validateValue(schema *jsonschema.Schema, raw string) error {
 }
 
 func (r *Response) stop(reason string) error {
+	if r.executionID != "" {
+		return errors.New("missing local execution result")
+	}
 	if reason == "" {
 		return errors.New("missing stop_reason")
 	}
