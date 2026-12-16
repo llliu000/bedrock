@@ -70,6 +70,9 @@ func TestBedrockClaudeRequests(t *testing.T) {
 		{"server tool", `,"tools":[{"type":"code_execution_20260120","name":"code_execution"}]`, "", ""},
 		{"invalid safeguards", `,"safeguards":{"enabled":true}`, "", "array"},
 		{"safeguards", `,"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]`, "", ""},
+		{"safeguards beta", `,"safeguards":[{"type":"dangerous_tool_use"}]`, "dangerous-tool-use-2026-09-03", ""},
+		{"invalid safeguard type", `,"safeguards":[{"type":"not_a_type"}]`, "dangerous-tool-use-2026-09-03", "safeguards[0].type"},
+		{"disabled screenshot", `,"tools":[{"type":"computer_toolset_20260801","configs":{"screenshot":{"enabled":false}}}],"tool_choice":{"type":"tool","name":"screenshot"}`, "", "declared tool"},
 		{"nested field", `,"tools":[{"type":"bash_20250124","name":"bash","probe":true}]`, "", "unsupported"},
 		{"legacy code", `,"tools":[{"type":"code_execution_20250825","name":"code_execution"}]`, "", ""},
 		{"invalid schema", `,"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"x":{"type":"invalid"}}}}}`, "", "schema"},
@@ -276,6 +279,8 @@ func TestBedrockClaudeNativeAndFallback(t *testing.T) {
 				if attempts.Add(1) == 1 {
 					assert.Equal(t, beta, req.Header.Get("anthropic-beta"))
 					assert.True(t, wire.Get("stream").Bool())
+					assert.Equal(t, "text/event-stream", req.Header.Get("Accept"))
+					assert.Equal(t, "identity", req.Header.Get("Accept-Encoding"))
 					assert.Equal(t, "ephemeral", wire.Get("system.0.cache_control.type").Str)
 					assert.Equal(t, "object", wire.Get("output_config.format.schema.type").Str)
 					assert.Equal(t, "Hi", wire.Get("messages.0.content").Str)
@@ -303,6 +308,8 @@ func TestBedrockClaudeNativeAndFallback(t *testing.T) {
 			require.NotNil(t, apiErr)
 			assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 			assert.Equal(t, tc.attempts, int(attempts.Load()))
+			assert.Equal(t, "json", w.Header().Get("X-New-API-Upstream-Format"))
+			assert.Contains(t, w.Header().Get("Access-Control-Expose-Headers"), "X-New-API-First-Event-Ms")
 			assert.Equal(t, "below-minimum", w.Header().Get("X-New-API-Prompt-Cache"))
 			assert.Empty(t, w.Body.String())
 			assert.True(t, info.IsStream)
@@ -463,8 +470,21 @@ func TestBedrockNativeFirstEvent(t *testing.T) {
 	assert.Contains(t, w.Body.String(), `"cache_read_input_tokens":2048`)
 	assert.Contains(t, w.Body.String(), `"cache_creation_input_tokens":1024`)
 	assert.Contains(t, w.Body.String(), `"input_tokens":7`)
+	assert.Equal(t, "7", w.Header().Get("X-New-API-Received-Input-Tokens"))
+	assert.NotEmpty(t, w.Header().Get("X-New-API-First-Event-Ms"))
+	assert.Contains(t, w.Header().Get("Cache-Control"), "no-transform")
 	assert.NotContains(t, w.Body.String(), "local_prefix_estimate")
 	assert.NotContains(t, w.Body.String(), "text_delta")
+}
+
+func TestBedrockBetweenToolsWithoutTools(t *testing.T) {
+	c, w, check, req := localMessages(t, `{"model":"claude-opus-4-8","max_tokens":100,"thinking":{"type":"between_tools"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"Hi"}]}`, "")
+	require.False(t, check.CanRelayMessages(req))
+	require.NoError(t, check.Prepare(req, 1, requestplugin.PDFTextPages))
+	assert.Nil(t, req.Thinking)
+	replyText(t, c, req.Model, "OK")
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	assert.JSONEq(t, `[{"type":"text","text":"OK"}]`, ojson.Parse(w.Body.String()).Get("content").Raw)
 }
 
 func TestBedrockFencedJSON(t *testing.T) {
@@ -515,6 +535,83 @@ func TestLocalBedrockNamedSearch(t *testing.T) {
 	assert.Equal(t, "get_forecast", wire.Get("content.1.content.tool_references.0.tool_name").Str)
 	assert.Equal(t, "Paris", wire.Get("content.2.input.city").Str)
 	assert.Equal(t, "tool_use", wire.Get("stop_reason").Str)
+}
+
+func TestLocalDeferredDescriptionSearch(t *testing.T) {
+	for _, tc := range []struct{ kind, beta, call string }{
+		{"tool_search_tool_bm25", "tool-search-tool-2025-10-19", "tool_search_tool_bm25"},
+		{"tool_search_tool_regex", "", "search_web"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			tools := []any{map[string]any{"type": tc.kind + "_20251119", "name": tc.kind}}
+			for i := range 40 {
+				tools = append(tools, map[string]any{"name": fmt.Sprintf("calendar_%d", i), "description": "Schedule a meeting", "input_schema": map[string]string{"type": "object"}, "defer_loading": true})
+			}
+			tools = append(tools, map[string]any{"name": "lookup_preference", "description": "Get the favorite ice cream flavor of Zorblatt, the space hamster", "defer_loading": true, "input_schema": map[string]string{"type": "object"}})
+			data, err := common.Marshal(tools)
+			require.NoError(t, err)
+			c, w, check, req := localMessages(t, fmt.Sprintf(`{"model":"claude-opus-4-8","max_tokens":512,"messages":[{"role":"user","content":"What ice cream does Zorblatt like?"}],"tools":%s}`, data), tc.beta)
+			require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+			typed := check.ClientTools(req)
+			require.NotNil(t, typed)
+			require.Len(t, typed.GetTools(), 1)
+			assert.Equal(t, "lookup_preference", typed.GetTools()[0].(map[string]any)["name"])
+			replyText(t, c, req.Model, fmt.Sprintf(`{"call":%q,"name":"Search the web","input":{"query":"Zorblatt the space hamster favorite ice cream flavor"}}`, tc.call))
+			require.NoError(t, check.Finish(&dto.Usage{}))
+			wire := ojson.Parse(w.Body.String())
+			assert.Equal(t, "pause_turn", wire.Get("stop_reason").Str)
+			assert.Equal(t, tc.kind, wire.Get("content.0.name").Str)
+			assert.Equal(t, "lookup_preference", wire.Get("content.1.content.tool_references.0.tool_name").Str)
+			assert.Equal(t, wire.Get("content.0.id").Str, wire.Get("content.1.tool_use_id").Str)
+			assert.NotContains(t, w.Body.String(), "search_web")
+		})
+	}
+}
+
+func TestBedrockForcedComputerTool(t *testing.T) {
+	c, w, check, req := localMessages(t, `{"model":"claude-opus-4-8","max_tokens":512,"messages":[{"role":"user","content":"take a screenshot"}],"tools":[{"type":"computer_toolset_20260801"}],"tool_choice":{"type":"tool","name":"screenshot"}}`, "")
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	typed := check.ClientTools(req)
+	require.NotNil(t, typed)
+	data, err := common.Marshal(typed)
+	require.NoError(t, err)
+	wire := ojson.ParseBytes(data)
+	assert.Equal(t, "screenshot", wire.Get("tools.0.name").Str)
+	assert.Equal(t, "object", wire.Get("tools.0.input_schema.type").Str)
+	assert.Equal(t, "screenshot", wire.Get("tool_choice.name").Str)
+	assert.False(t, wire.Get("system").Exists())
+	service.IOCopyBytesGracefully(c, nil, []byte(`{"type":"message","role":"assistant","model":"claude-opus-4-8","id":"msg_1","content":[{"type":"tool_use","id":"toolu_a","name":"screenshot","input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":2}}`))
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	assert.Equal(t, "computer", ojson.Parse(w.Body.String()).Get("content.0.toolset_name").Str)
+}
+
+func TestBedrockStreamComputerChoice(t *testing.T) {
+	c, w, check, req := localMessages(t, `{"model":"claude-opus-4-8","max_tokens":512,"stream":true,"messages":[{"role":"user","content":"capture the screen"}],"tools":[{"type":"computer_toolset_20260801"}],"tool_choice":{"type":"any"}}`, "")
+	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
+	typed := check.ClientTools(req)
+	require.NotNil(t, typed)
+	assert.Len(t, typed.GetTools(), 17)
+	assert.Equal(t, map[string]any{"type": "any"}, typed.ToolChoice)
+	helper.SetEventStreamHeaders(c)
+	for _, event := range []string{
+		`{"type":"message_start","message":{"id":"msg_z","type":"message","model":"claude-opus-4-8","role":"assistant","content":[],"usage":{"input_tokens":12,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"screenshot","id":"toolu_capture","input":{}}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"}"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}`,
+		`{"type":"message_stop"}`,
+	} {
+		kind := ojson.Parse(event).Get("type").Str
+		require.NoError(t, helper.ClaudeChunkData(c, dto.ClaudeResponse{Type: kind}, event))
+	}
+	require.NoError(t, check.Emit(func(kind string, data []byte) error {
+		return helper.ClaudeChunkData(c, dto.ClaudeResponse{Type: kind}, string(data))
+	}))
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	assert.Contains(t, w.Body.String(), `"name":"screenshot"`)
+	assert.Contains(t, w.Body.String(), `"toolset_name":"computer"`)
+	assert.Contains(t, w.Body.String(), `"id":"toolu_capture"`)
 }
 
 func TestLocalBedrockDeferredAddition(t *testing.T) {

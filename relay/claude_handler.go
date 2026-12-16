@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -31,6 +33,8 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	c.Header("X-New-API-Input-Token-Estimate", "")
 	c.Header("X-New-API-Local-Cache-Read-Tokens", "")
 	c.Header("X-New-API-Local-Cache-Write-Tokens", "")
+	c.Header("X-New-API-Upstream-Format", "")
+	c.Header("X-New-API-Upstream-Headers-Ms", "")
 
 	claudeReq, ok := info.Request.(*dto.ClaudeRequest)
 
@@ -101,6 +105,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	defer bedrock.End(c)
 	check.Observe(info.UserId, info.ChannelId, info.StartTime)
 	c.Header("X-New-API-Bedrock-Compatibility", "local")
+	c.Writer.Header().Add("Access-Control-Expose-Headers", "X-New-API-Bedrock-Compatibility, X-New-API-Bedrock-Mode, X-New-API-Upstream-Format, X-New-API-Upstream-Headers-Ms, X-New-API-First-Event-Ms, X-New-API-Received-Input-Tokens, X-New-API-Input-Token-Estimate, X-New-API-Prompt-Cache, X-New-API-Local-Cache-Read-Tokens, X-New-API-Local-Cache-Write-Tokens")
 	if info.ChannelType == constant.ChannelTypeAnthropic && check.CanRelayMessages(request) {
 		if err := check.CachePrefixes(); err != nil {
 			return newConvertRequestFailedError(c, info, err)
@@ -142,7 +147,20 @@ func relayClaudeAttempt(c *gin.Context, info *relaycommon.RelayInfo, adaptor cha
 			c.Request.Header, info.IsStream, info.IsClaudeBetaQuery = headers, stream, beta
 		}()
 		check.InputHeaders(c.Writer.Header())
+		if info.ChannelType == constant.ChannelTypeAnthropic {
+			if typed := check.ClientTools(request); typed != nil {
+				apiErr := sendClaudeRequest(c, info, adaptor, typed, validate, native)
+				if apiErr == nil || apiErr.StatusCode != http.StatusBadRequest || c.Writer.Written() || !check.ExtensionRejected(apiErr.Error()) {
+					return apiErr
+				}
+				info.IsStream = request.IsStream(c.Request)
+			}
+		}
 	}
+	return sendClaudeRequest(c, info, adaptor, request, validate, native)
+}
+
+func sendClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, request *dto.ClaudeRequest, validate, native bool) (newAPIError *types.NewAPIError) {
 	if !native && !model_setting.GetGlobalSettings().PassThroughRequestEnabled &&
 		!info.ChannelSetting.PassThroughBodyEnabled &&
 		service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName) {
@@ -216,6 +234,19 @@ func relayClaudeAttempt(c *gin.Context, info *relaycommon.RelayInfo, adaptor cha
 
 	if resp != nil {
 		httpResp = resp.(*http.Response)
+		if validate {
+			if !info.StartTime.IsZero() {
+				c.Header("X-New-API-Upstream-Headers-Ms", strconv.FormatInt(time.Since(info.StartTime).Milliseconds(), 10))
+			}
+			switch {
+			case strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream"):
+				c.Header("X-New-API-Upstream-Format", "sse")
+			case strings.HasPrefix(httpResp.Header.Get("Content-Type"), "application/json"):
+				c.Header("X-New-API-Upstream-Format", "json")
+			default:
+				c.Header("X-New-API-Upstream-Format", "other")
+			}
+		}
 		if httpResp.StatusCode != http.StatusOK {
 			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
 			service.ResetStatusCode(newAPIError, statusCodeMappingStr)

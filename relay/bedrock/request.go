@@ -61,6 +61,7 @@ type requestRules struct {
 }
 
 const fallbackBeta = "server-side-fallback-2026-07-01"
+const safeguardBeta = "dangerous-tool-use-2026-09-03"
 
 // Validate the original object as well as the DTO. Unknown or duplicate
 // fields would otherwise disappear on conversion but survive passthrough.
@@ -124,7 +125,7 @@ func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest, readPDF func([]byte
 		for part := range strings.SplitSeq(line, ",") {
 			beta := strings.TrimSpace(part)
 			switch beta {
-			case fallbackBeta, "context-management-2025-06-27", "compact-2026-01-12", "compact-2026-09-04", "thinking-binding-controls-2026-08-01",
+			case fallbackBeta, safeguardBeta, "context-management-2025-06-27", "compact-2026-01-12", "compact-2026-09-04", "thinking-binding-controls-2026-08-01",
 				"mid-conversation-tool-changes-2026-07-01", "mid-conversation-output-config-2026-07-01", "inline-tools-2026-09-15",
 				"prompt-caching-2024-07-31", "extended-cache-ttl-2025-04-11", "structured-outputs-2025-11-13",
 				"tool-search-tool-2025-10-19", "fine-grained-tool-streaming-2025-05-14", "computer-use-2025-11-24", "computer-use-2025-01-24",
@@ -270,9 +271,15 @@ func (r *requestRules) generation(body ojson.Result, req *dto.ClaudeRequest) err
 		if !guards.IsArray() {
 			return errors.New("safeguards must be an array")
 		}
-		for _, guard := range guards.Array() {
-			if fields(guard, "type classifier_context") != nil || guard.Get("type").Str != "dangerous_tool_use" || !guard.Get("classifier_context").IsObject() {
-				return errors.New("invalid safeguard")
+		for i, guard := range guards.Array() {
+			if err := fields(guard, "type classifier_context"); err != nil {
+				return fmt.Errorf("safeguards[%d]: %w", i, err)
+			}
+			if guard.Get("type").Str != "dangerous_tool_use" {
+				return fmt.Errorf("safeguards[%d].type must be 'dangerous_tool_use'", i)
+			}
+			if ctx := guard.Get("classifier_context"); ctx.Exists() && !ctx.IsObject() {
+				return fmt.Errorf("safeguards[%d].classifier_context must be an object", i)
 			}
 		}
 	}

@@ -93,6 +93,8 @@ func (s *localStream) accumulate(event string, data []byte) error {
 		b := e.Block
 		p := &strings.Builder{}
 		switch b["type"] {
+		case "tool_use":
+			// Typed client tools can return partial JSON inputs.
 		case "text", "thinking":
 			text, _ := b[b["type"].(string)].(string)
 			p.WriteString(text)
@@ -104,6 +106,12 @@ func (s *localStream) accumulate(event string, data []byte) error {
 	case "content_block_delta":
 		p := s.parts[e.Index]
 		switch e.Delta["type"] {
+		case "input_json_delta":
+			part, ok := e.Delta["partial_json"].(string)
+			if !ok {
+				return errors.New("invalid tool input fragment")
+			}
+			p.WriteString(part)
 		case "signature_delta":
 			s.blocks[e.Index].(object)["signature"] = e.Delta["signature"]
 		case "text_delta", "thinking_delta":
@@ -118,7 +126,17 @@ func (s *localStream) accumulate(event string, data []byte) error {
 		}
 	case "content_block_stop":
 		b := s.blocks[e.Index].(object)
-		b[b["type"].(string)] = s.parts[e.Index].String()
+		if b["type"] == "tool_use" {
+			if raw := s.parts[e.Index].String(); raw != "" {
+				var input object
+				if common.UnmarshalJsonStr(raw, &input) != nil || input == nil {
+					return errors.New("invalid streamed tool input")
+				}
+				b["input"] = input
+			}
+		} else {
+			b[b["type"].(string)] = s.parts[e.Index].String()
+		}
 		delete(s.parts, e.Index)
 	case "message_delta":
 		if e.Delta["stop_reason"] == nil {

@@ -140,10 +140,31 @@ func (l *localRequest) answer(msg object) error {
 	}
 	if l.nonce != "" && msg["stop_reason"] == "end_turn" {
 		var call object
-		if common.UnmarshalJsonStr(jsonText(text.String()), &call) == nil && call["call"] == l.nonce {
-			blocks = []any{object{"type": "tool_use", "name": call["name"], "input": call["input"], "id": "toolu_" + common.GetUUID()}}
-			hasThinking = false
-			msg["stop_reason"] = "tool_use"
+		if common.UnmarshalJsonStr(jsonText(text.String()), &call) == nil {
+			token, _ := call["call"].(string)
+			name, _ := call["name"].(string)
+			input, _ := call["input"].(object)
+			// Some text-only adaptors put the search name in "call". This
+			// fallback is restricted to the local index, never a web call.
+			if l.search != "" && l.available(l.search) && (token == l.search || token == "search_web" && l.definitions[token] == nil) && input != nil && (input["query"] != nil || input["pattern"] != nil) {
+				if len(l.discovery) > 0 {
+					blocks = nil
+					msg["stop_reason"] = "pause_turn"
+				} else {
+					name, token = l.search, l.nonce
+					if l.search == "tool_search_tool_regex" && input["pattern"] == nil {
+						query, _ := input["query"].(string)
+						if terms := searchTerms(query); len(terms) > 0 {
+							input = object{"pattern": "(?i)(" + strings.Join(terms, "|") + ")"}
+						}
+					}
+				}
+			}
+			if token == l.nonce && msg["stop_reason"] == "end_turn" {
+				blocks = []any{object{"type": "tool_use", "name": name, "input": input, "id": "toolu_" + common.GetUUID()}}
+				hasThinking = false
+				msg["stop_reason"] = "tool_use"
+			}
 		}
 	}
 	var out []any
@@ -172,7 +193,7 @@ func (l *localRequest) answer(msg object) error {
 		out = append(out, object{"type": "thinking", "thinking": summary, "signature": l.sign("thinking", l.prefix, summary)})
 	}
 	out = append(out, l.discovery...)
-	called := false
+	called := len(l.discovery) > 0 && l.forced == "*"
 	for _, item := range blocks {
 		b, ok := item.(object)
 		if !ok {
@@ -188,6 +209,12 @@ func (l *localRequest) answer(msg object) error {
 			}
 			called = true
 			if name == l.search {
+				id = "srvtoolu_" + common.GetUUID()
+				b["id"] = id
+				if name == "tool_search_tool_regex" && input["pattern"] == nil {
+					input["pattern"] = input["query"]
+					delete(input, "query")
+				}
 				result, err := l.searchResult(id, input)
 				if err != nil {
 					return err

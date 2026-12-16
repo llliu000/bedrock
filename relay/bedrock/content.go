@@ -50,6 +50,16 @@ func (r *requestRules) content(body ojson.Result) error {
 		if err := r.tool(tool); err != nil {
 			return err
 		}
+		for _, member := range toolsetMembers(tool.Get("type").Str) {
+			options := tool.Get("configs." + member)
+			if options.Get("enabled").Type == ojson.False {
+				continue
+			}
+			if _, exists := r.tools[member]; exists {
+				return errors.New("duplicate toolset member")
+			}
+			r.tools[member] = options.Get("defer_loading").Bool()
+		}
 		if name := tool.Get("name").Str; name != "" {
 			if _, exists := r.tools[name]; exists {
 				return errors.New("duplicate tool name")

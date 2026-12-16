@@ -4,12 +4,25 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 )
+
+func toolsetMembers(kind string) []string {
+	switch kind {
+	case "computer_toolset_20260801":
+		return []string{"cursor_position", "double_click", "hold_key", "key", "left_click", "left_click_drag", "left_mouse_down", "left_mouse_up", "middle_click", "mouse_move", "right_click", "screenshot", "scroll", "triple_click", "type", "wait", "zoom"}
+	case "browser_toolset_20260801":
+		return []string{"navigate", "click", "type", "scroll", "screenshot", "go_back", "go_forward"}
+	default:
+		return nil
+	}
+}
 
 func (l *localRequest) declare(tool object) error {
 	name, _ := tool["name"].(string)
@@ -17,12 +30,7 @@ func (l *localRequest) declare(tool object) error {
 	switch kind {
 	case "computer_toolset_20260801", "browser_toolset_20260801":
 		configs, _ := tool["configs"].(object)
-		members := []string{"cursor_position", "double_click", "hold_key", "key", "left_click", "left_click_drag",
-			"left_mouse_down", "left_mouse_up", "middle_click", "mouse_move", "right_click", "screenshot",
-			"scroll", "triple_click", "type", "wait", "zoom"}
-		if kind == "browser_toolset_20260801" {
-			members = []string{"navigate", "click", "type", "scroll", "screenshot", "go_back", "go_forward"}
-		}
+		members := toolsetMembers(kind)
 		for name := range configs {
 			if !slices.Contains(members, name) {
 				return errors.New("unknown toolset member")
@@ -83,9 +91,9 @@ func (l *localRequest) available(name string) bool {
 	return tool != nil && !l.removed[name] && (tool["defer_loading"] != true || l.loaded[name])
 }
 
-// Resolve an explicitly named deferred tool before inference. Only search
-// names in this request and expose only the matching definitions.
-func (l *localRequest) discoverNamedTool(text string, choice any) error {
+// Search only the client's deferred definitions. A question need not
+// mention the exact name of the tool that can answer it.
+func (l *localRequest) discoverTools(text string, choice any) error {
 	options, _ := choice.(object)
 	if !l.available(l.search) || options["type"] == "none" {
 		return nil
@@ -97,31 +105,70 @@ func (l *localRequest) discoverNamedTool(text string, choice any) error {
 		name, _ := options["name"].(string)
 		words = []string{name}
 	}
+	var query string
 	for _, name := range words {
 		if l.definitions[name]["defer_loading"] != true || l.loaded[name] || l.removed[name] {
 			continue
 		}
-		query := name
+		query = name
 		if l.search == "tool_search_tool_regex" {
 			query = "^" + regexp.QuoteMeta(name) + "$"
 		}
-		input := object{"query": query}
-		id := "srvtoolu_" + common.GetUUID()
-		result, err := l.searchResult(id, input)
-		if err != nil {
-			return err
-		}
-		refs := result["content"].(object)["tool_references"].([]object)
-		if len(refs) == 0 {
-			continue
-		}
-		for _, ref := range refs {
-			l.loaded[ref["tool_name"].(string)] = true
-		}
-		l.discovery = []any{object{"type": "server_tool_use", "id": id, "name": l.search, "input": input}, result}
 		break
 	}
+	if query == "" {
+		if options["type"] == "tool" {
+			return nil
+		}
+		terms := searchTerms(text)
+		if len(terms) == 0 {
+			return nil
+		}
+		query = strings.Join(terms, " ")
+		if l.search == "tool_search_tool_regex" {
+			query = "(?i)(" + strings.Join(terms, "|") + ")"
+		}
+	}
+	input := object{"query": query}
+	if l.search == "tool_search_tool_regex" {
+		input = object{"pattern": query}
+	}
+	id := "srvtoolu_" + common.GetUUID()
+	result, err := l.searchResult(id, input)
+	if err != nil {
+		return err
+	}
+	refs := result["content"].(object)["tool_references"].([]object)
+	if len(refs) == 0 {
+		return nil
+	}
+	for _, ref := range refs {
+		l.loaded[ref["tool_name"].(string)] = true
+	}
+	l.discovery = []any{object{"type": "server_tool_use", "id": id, "name": l.search, "input": input}, result}
 	return nil
+}
+
+var searchWord = regexp.MustCompile(`[\p{L}\p{N}]+`)
+
+func searchTerms(text string) []string {
+	var terms []string
+	size := 0
+	for _, word := range searchWord.FindAllString(strings.ToLower(text), 128) {
+		switch word {
+		case "the", "and", "for", "what", "which", "with", "can", "you", "from", "this", "that", "find", "tell", "use", "using", "tool", "tools", "search", "please", "answer", "only", "call", "get":
+			continue
+		}
+		if len(word) < 3 || len(word) > 80 || slices.Contains(terms, word) {
+			continue
+		}
+		size += len(word) + 1
+		if size > 480 || len(terms) >= 32 {
+			break
+		}
+		terms = append(terms, word)
+	}
+	return terms
 }
 
 func (l *localRequest) toolInstructions(system *strings.Builder, choice any) error {
@@ -147,7 +194,14 @@ func (l *localRequest) toolInstructions(system *strings.Builder, choice any) err
 			tool = object{"name": name, "description": "Bounded integer calculator. Request command echo $((expression)) using only integers, parentheses and + - * / %. No other commands are available.", "input_schema": object{"type": "object", "properties": object{"command": object{"type": "string"}}, "required": []string{"command"}}}
 		}
 		if name == l.search {
-			tool = object{"name": name, "description": "Search deferred tools by query. Use a regular expression for regex search.", "input_schema": object{"type": "object", "properties": object{"query": object{"type": "string"}}, "required": []string{"query"}}}
+			if len(l.discovery) > 0 && l.forced != l.search {
+				continue
+			}
+			key := "query"
+			if name == "tool_search_tool_regex" {
+				key = "pattern"
+			}
+			tool = object{"name": name, "description": "Search deferred tools by keyword or regex pattern.", "input_schema": object{"type": "object", "properties": object{key: object{"type": "string"}}, "required": []string{key}}}
 		}
 		tools = append(tools, tool)
 	}
@@ -162,6 +216,8 @@ func (l *localRequest) toolInstructions(system *strings.Builder, choice any) err
 		return err
 	}
 	l.nonce = common.GetUUID()
+	l.offered = tools
+	l.promptEnd = system.Len()
 	fmt.Fprintf(system, "\nAvailable client tools: %s\nTo request a tool, return only a JSON object of the form {\"call\":%q,\"name\":\"tool name\",\"input\":{}}. Use only listed tools. Do not execute tools.", definitions, l.nonce)
 	if l.forced != "" {
 		system.WriteString(" You must request one tool.")
@@ -169,11 +225,49 @@ func (l *localRequest) toolInstructions(system *strings.Builder, choice any) err
 	return nil
 }
 
+// ClientTools renders resolved definitions as ordinary Messages tools.
+// Hidden definitions and provider-specific toolset fields stay at the gateway.
+func (r *Response) ClientTools(req *dto.ClaudeRequest) *dto.ClaudeRequest {
+	l := r.local
+	if l == nil || len(l.offered) == 0 || (!r.rules.computer && !r.rules.toolSearch) || l.guarded {
+		return nil
+	}
+	tools := make([]any, 0, len(l.offered))
+	for _, tool := range l.offered {
+		name, _ := tool["name"].(string)
+		schema := tool["input_schema"]
+		if schema == nil {
+			schema = object{"type": "object", "properties": object{}}
+		}
+		ordinary := object{"name": name, "input_schema": schema}
+		if description, ok := tool["description"].(string); ok {
+			ordinary["description"] = description
+		} else if set, ok := tool["toolset_name"].(string); ok {
+			ordinary["description"] = set + " tool: " + strings.ReplaceAll(name, "_", " ")
+			if name == "screenshot" {
+				ordinary["description"] = "Capture the current screen. Takes no arguments."
+			}
+		}
+		tools = append(tools, ordinary)
+	}
+	attempt := *req
+	attempt.Tools = tools
+	attempt.ToolChoice = r.rules.request.ToolChoice
+	attempt.System = nil
+	if l.promptEnd > 0 {
+		attempt.System = req.GetStringSystem()[:l.promptEnd]
+	}
+	return &attempt
+}
+
 // Tool search is local and restricted to the request's deferred definitions.
 // A pause_turn lets the client continue with the matching tool references
 // without an extra unmetered upstream inference.
 func (l *localRequest) searchResult(id string, input object) (object, error) {
 	query, _ := input["query"].(string)
+	if pattern, ok := input["pattern"].(string); ok && l.search == "tool_search_tool_regex" {
+		query = pattern
+	}
 	if query == "" || len(query) > 512 {
 		return nil, errors.New("invalid tool search query")
 	}
@@ -186,10 +280,15 @@ func (l *localRequest) searchResult(id string, input object) (object, error) {
 		}
 	}
 	type match struct {
-		name  string
-		score int
+		name      string
+		length    int
+		frequency map[string]int
+		score     float64
 	}
 	var matches []match
+	terms := searchTerms(query)
+	df := make(map[string]int)
+	tokenCount, documents := 0, 0
 	for name, tool := range l.definitions {
 		if tool["defer_loading"] != true || l.removed[name] || l.loaded[name] {
 			continue
@@ -198,26 +297,50 @@ func (l *localRequest) searchResult(id string, input object) (object, error) {
 		if err != nil {
 			return nil, err
 		}
-		score := 0
+		documents++
+		m := match{name: name, frequency: make(map[string]int)}
 		if pattern != nil {
-			if pattern.MatchString(name) || pattern.Match(data) {
-				score = 1
+			if !pattern.MatchString(name) && !pattern.Match(data) {
+				continue
 			}
-		} else {
-			doc := strings.ToLower(string(data))
-			for word := range strings.FieldsSeq(strings.ToLower(query)) {
-				score += strings.Count(doc, word)
-			}
+			m.score = 1
 		}
-		if score > 0 {
-			matches = append(matches, match{name, score})
+		if strings.EqualFold(name, query) {
+			m.score += 1000
+		}
+		for _, word := range searchWord.FindAllString(strings.ToLower(string(data)), -1) {
+			m.length++
+			if !slices.Contains(terms, word) {
+				continue
+			}
+			if m.frequency[word] == 0 {
+				df[word]++
+			}
+			m.frequency[word]++
+		}
+		tokenCount += m.length
+		if m.score > 0 || len(m.frequency) > 0 {
+			matches = append(matches, m)
+		}
+	}
+	// BM25 also ranks broad regex matches by their relevant query terms.
+	for i := range matches {
+		m := &matches[i]
+		lengthRatio := float64(m.length) * float64(documents) / float64(max(1, tokenCount))
+		for _, word := range terms {
+			f := float64(m.frequency[word])
+			idf := math.Log1p((float64(documents-df[word]) + 0.5) / (float64(df[word]) + 0.5))
+			m.score += idf * f * 2.2 / (f + 1.2*(0.25+0.75*lengthRatio))
 		}
 	}
 	slices.SortFunc(matches, func(a, b match) int {
 		if a.score == b.score {
 			return strings.Compare(a.name, b.name)
 		}
-		return b.score - a.score
+		if a.score > b.score {
+			return -1
+		}
+		return 1
 	})
 	refs := make([]object, 0, 5)
 	for _, m := range matches[:min(5, len(matches))] {

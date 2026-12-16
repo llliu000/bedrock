@@ -19,6 +19,8 @@ type object = map[string]any
 // State is per attempt. Never store reduced messages, tool permissions or
 // generated output on the original request shared by retries.
 type localRequest struct {
+	offered                    []object
+	promptEnd                  int
 	explain                    bool
 	discovery                  []any
 	autoCompact                bool
@@ -64,8 +66,11 @@ func (l *localRequest) verify(sig, kind, prefix, value string) bool {
 // CanRelayMessages keeps native cache checkpoints, structured outputs and
 // streaming intact. Gateway signatures and local edits must stay local.
 func (r *Response) CanRelayMessages(req *dto.ClaudeRequest) bool {
+	if req.Thinking != nil && req.Thinking.Type == "between_tools" {
+		return false
+	}
 	if r.rules == nil || r.rules.explicitCompaction || len(req.ContextManagement) != 0 ||
-		len(req.Safeguards) != 0 || r.rules.betas["thinking-binding-controls-2026-08-01"] ||
+		len(req.Safeguards) != 0 || r.rules.betas[safeguardBeta] || r.rules.betas["thinking-binding-controls-2026-08-01"] ||
 		r.rules.toolSearch || r.rules.computer || r.rules.codeExecution || r.rules.betas[fallbackBeta] {
 		return false
 	}
@@ -240,7 +245,7 @@ func (r *Response) Prepare(req *dto.ClaudeRequest, estimate int, readPDF func([]
 					continue
 				}
 				text, _ := messages[i].Content.(string)
-				if err := l.discoverNamedTool(text, req.ToolChoice); err != nil {
+				if err := l.discoverTools(text, req.ToolChoice); err != nil {
 					return err
 				}
 				break

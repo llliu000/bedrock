@@ -208,6 +208,9 @@ func SetEventStreamHeaders(c *gin.Context) {
 
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
+	if bedrock.Current(c) != nil {
+		c.Writer.Header().Set("Cache-Control", "no-cache, no-transform")
+	}
 	c.Writer.Header().Set("Connection", "keep-alive")
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
@@ -228,6 +231,9 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 			if err != nil || jsonData == nil {
 				return err
 			}
+			if resp.Type == "message_start" && !c.Writer.Written() {
+				check.MessageHeaders(c.Writer.Header())
+			}
 		}
 		c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
 		c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonData)})
@@ -243,6 +249,9 @@ func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) error
 			return err
 		}
 		data = string(wire)
+		if resp.Type == "message_start" && !c.Writer.Written() {
+			check.MessageHeaders(c.Writer.Header())
+		}
 	}
 	return writeStreamEvent(c, resp.Type, data)
 }

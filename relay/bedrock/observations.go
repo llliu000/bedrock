@@ -3,6 +3,8 @@ package bedrock
 import (
 	"crypto/sha256"
 	"fmt"
+	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -114,3 +116,14 @@ func (r *Response) record() {
 }
 
 func (r *Response) Diagnostics() map[string]any { return r.report }
+
+// These measurements precede client-side cache splitting. The first
+// event can arrive before text and before the final usage is known.
+func (r *Response) MessageHeaders(h http.Header) {
+	if !r.start.IsZero() && !r.firstEvent.IsZero() {
+		h.Set("X-New-API-First-Event-Ms", strconv.FormatInt(r.firstEvent.Sub(r.start).Milliseconds(), 10))
+	}
+	if r.local == nil || !r.local.summary {
+		h.Set("X-New-API-Received-Input-Tokens", strconv.FormatInt(r.input, 10))
+	}
+}
