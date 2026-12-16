@@ -51,6 +51,8 @@ type requestRules struct {
 	compactEdit        bool
 	toolSearch         bool
 	codeExecution      bool
+	fineToolStreaming  bool
+	requiredTool       string
 	model              string
 	betas              map[string]bool
 	tools              map[string]bool
@@ -62,6 +64,7 @@ type requestRules struct {
 
 const fallbackBeta = "server-side-fallback-2026-07-01"
 const safeguardBeta = "dangerous-tool-use-2026-09-03"
+const fineToolBeta = "fine-grained-tool-streaming-2025-05-14"
 
 // Validate the original object as well as the DTO. Unknown or duplicate
 // fields would otherwise disappear on conversion but survive passthrough.
@@ -128,7 +131,7 @@ func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest, readPDF func([]byte
 			case fallbackBeta, safeguardBeta, "context-management-2025-06-27", "compact-2026-01-12", "compact-2026-09-04", "thinking-binding-controls-2026-08-01",
 				"mid-conversation-tool-changes-2026-07-01", "mid-conversation-output-config-2026-07-01", "inline-tools-2026-09-15",
 				"prompt-caching-2024-07-31", "extended-cache-ttl-2025-04-11", "structured-outputs-2025-11-13",
-				"tool-search-tool-2025-10-19", "fine-grained-tool-streaming-2025-05-14", "computer-use-2025-11-24", "computer-use-2025-01-24",
+				"tool-search-tool-2025-10-19", fineToolBeta, "computer-use-2025-11-24", "computer-use-2025-01-24",
 				"token-efficient-tools-2025-02-19", "interleaved-thinking-2025-05-14", "effort-2025-11-24", "context-1m-2025-08-07", "output-128k-2025-02-19":
 				rules.betas[beta] = true
 			default:

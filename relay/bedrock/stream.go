@@ -32,6 +32,14 @@ func (r *Response) StreamEvent(event string, data []byte) ([]byte, error) {
 				return nil, r.err
 			}
 			switch event {
+			case "content_block_start":
+				// A plain client tool needs no local text conversion. Once
+				// it starts, forward its original ID and deltas as they arrive.
+				if len(s.blocks) != 1 || s.blocks[0].(object)["type"] != "tool_use" ||
+					!r.FineToolStreaming() || r.local.thinking || !r.CanRelayMessages(r.rules.request) {
+					return nil, nil
+				}
+				r.collect = nil
 			case "message_start":
 				if r.local.summary {
 					start := object{"type": "message_start", "message": object{"id": s.message["id"], "model": s.message["model"], "type": "message", "role": "assistant", "stop_reason": nil, "stop_sequence": nil, "content": []any{}, "usage": object{"input_tokens": 0, "output_tokens": 0}}}

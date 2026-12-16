@@ -186,6 +186,9 @@ func (r *requestRules) content(body ojson.Result) error {
 			if _, exists := r.tools[choice.Get("name").Str]; !exists {
 				return errors.New("tool_choice requires a declared tool")
 			}
+			r.requiredTool = choice.Get("name").Str
+		} else {
+			r.requiredTool = "*"
 		}
 	}
 	if r.citations && (body.Get("output_format").Exists() || body.Get("output_config.format").Exists()) {
@@ -255,6 +258,9 @@ func (r *requestRules) tool(tool ojson.Result) error {
 	case "", "custom":
 		if name == "" || tool.Get("input_schema.type").Str != "object" {
 			return errors.New("custom tools require name and object input_schema")
+		}
+		if r.request.IsStream(nil) && (r.betas[fineToolBeta] || tool.Get("eager_input_streaming").Bool()) {
+			r.fineToolStreaming = true
 		}
 		if tool.Get("strict").Bool() {
 			if len(r.strict) >= 20 {

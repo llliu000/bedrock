@@ -96,6 +96,7 @@ func (r *Response) ExtensionRejected(message string) bool {
 	m := strings.ToLower(message)
 	req := r.rules.request
 	return r.rules.breakpoints > 0 && (strings.Contains(m, "cache_control") || strings.Contains(m, "prompt-caching")) ||
+		r.FineToolStreaming() && strings.Contains(m, "eager_input_streaming") ||
 		len(req.GetTools()) > 0 && strings.Contains(m, "tool") ||
 		req.Thinking != nil && strings.Contains(m, "thinking") ||
 		(len(req.OutputConfig) > 0 || len(req.OutputFormat) > 0) &&

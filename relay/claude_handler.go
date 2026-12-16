@@ -106,7 +106,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	check.Observe(info.UserId, info.ChannelId, info.StartTime)
 	c.Header("X-New-API-Bedrock-Compatibility", "local")
 	c.Writer.Header().Add("Access-Control-Expose-Headers", "X-New-API-Bedrock-Compatibility, X-New-API-Bedrock-Mode, X-New-API-Upstream-Format, X-New-API-Upstream-Headers-Ms, X-New-API-First-Event-Ms, X-New-API-Received-Input-Tokens, X-New-API-Input-Token-Estimate, X-New-API-Prompt-Cache, X-New-API-Local-Cache-Read-Tokens, X-New-API-Local-Cache-Write-Tokens")
-	if info.ChannelType == constant.ChannelTypeAnthropic && check.CanRelayMessages(request) {
+	nativeMessages := info.ChannelType == constant.ChannelTypeAnthropic ||
+		(info.ChannelType == constant.ChannelTypeAws && check.FineToolStreaming())
+	if nativeMessages && check.CanRelayMessages(request) {
 		if err := check.CachePrefixes(); err != nil {
 			return newConvertRequestFailedError(c, info, err)
 		}
@@ -115,6 +117,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		// mutate both the DTO and the upstream streaming preference.
 		native, err := common.DeepCopy(request)
 		if err != nil {
+			return newConvertRequestFailedError(c, info, err)
+		}
+		if err := check.ApplyToolStreaming(native); err != nil {
 			return newConvertRequestFailedError(c, info, err)
 		}
 		stream := info.IsStream
@@ -147,7 +152,8 @@ func relayClaudeAttempt(c *gin.Context, info *relaycommon.RelayInfo, adaptor cha
 			c.Request.Header, info.IsStream, info.IsClaudeBetaQuery = headers, stream, beta
 		}()
 		check.InputHeaders(c.Writer.Header())
-		if info.ChannelType == constant.ChannelTypeAnthropic {
+		if info.ChannelType == constant.ChannelTypeAnthropic ||
+			check.FineToolStreaming() && (info.ChannelType == constant.ChannelTypeAws || info.ChannelType == constant.ChannelTypeOpenAI) {
 			if typed := check.ClientTools(request); typed != nil {
 				apiErr := sendClaudeRequest(c, info, adaptor, typed, validate, native)
 				if apiErr == nil || apiErr.StatusCode != http.StatusBadRequest || c.Writer.Written() || !check.ExtensionRejected(apiErr.Error()) {

@@ -28,6 +28,7 @@ type Response struct {
 	blocks                  map[int]*streamBlock
 	structuredText          strings.Builder
 	compactionSeen          bool
+	toolCalled              bool
 	executionID             string
 	signatures              map[string]bool
 	next                    int
@@ -166,6 +167,13 @@ func (r *Response) block(block ojson.Result) (*streamBlock, error) {
 			if b.kind == "server_tool_use" && (!r.rules.toolSearch || !strings.HasPrefix(name, "tool_search_tool_")) {
 				return nil, errors.New("unexpected server tool")
 			}
+			if b.kind == "tool_use" && r.rules.fineToolStreaming && r.rules.requiredTool != "" {
+				required := r.rules.requiredTool
+				if _, ok := r.rules.tools[name]; !ok || (required != "*" && name != required) {
+					return nil, errors.New("upstream tool call does not match tool_choice")
+				}
+				r.toolCalled = true
+			}
 			b.strict = r.rules.strict[name]
 			if b.strict != nil && !r.stream {
 				if err := validateValue(b.strict, block.Get("input").Raw); err != nil {
@@ -215,6 +223,14 @@ func (r *Response) stop(reason string) error {
 	}
 	if r.rules == nil {
 		return nil
+	}
+	if r.rules.fineToolStreaming && r.rules.requiredTool != "" && (reason == "end_turn" || reason == "tool_use") {
+		if !r.toolCalled {
+			return errors.New("upstream did not supply a required tool call")
+		}
+		if reason != "tool_use" {
+			return errors.New("expected tool_use stop_reason for a required tool call")
+		}
 	}
 	if r.rules.explicitCompaction && reason != "refusal" && reason != "max_tokens" && (reason != "compaction" || !r.compactionSeen || r.next != 1) {
 		return errors.New("expected a single signed compaction result")

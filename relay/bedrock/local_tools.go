@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 )
@@ -225,11 +226,48 @@ func (l *localRequest) toolInstructions(system *strings.Builder, choice any) err
 	return nil
 }
 
+func (r *Response) FineToolStreaming() bool {
+	return r.stream && r.rules != nil && r.rules.fineToolStreaming
+}
+
+// Apply the legacy beta default on the native attempt only. Keep each
+// schema's original key order and any explicit per-tool opt-out.
+func (r *Response) ApplyToolStreaming(req *dto.ClaudeRequest) error {
+	if !r.FineToolStreaming() || !r.rules.betas[fineToolBeta] {
+		return nil
+	}
+	raw, err := common.Marshal(req.Tools)
+	if err != nil {
+		return err
+	}
+	var tools []common.RawMessage
+	if err := common.Unmarshal(raw, &tools); err != nil {
+		return err
+	}
+	for i, tool := range tools {
+		def := ojson.ParseBytes(tool)
+		kind := def.Get("type").Str
+		if (kind != "" && kind != "custom") || def.Get("eager_input_streaming").Exists() {
+			continue
+		}
+		tools[i], err = ojson.SetBytes(tool, "eager_input_streaming", true)
+		if err != nil {
+			return err
+		}
+	}
+	raw, err = common.Marshal(tools)
+	if err != nil {
+		return err
+	}
+	req.Tools = common.RawMessage(raw)
+	return nil
+}
+
 // ClientTools renders resolved definitions as ordinary Messages tools.
 // Hidden definitions and provider-specific toolset fields stay at the gateway.
 func (r *Response) ClientTools(req *dto.ClaudeRequest) *dto.ClaudeRequest {
 	l := r.local
-	if l == nil || len(l.offered) == 0 || (!r.rules.computer && !r.rules.toolSearch) || l.guarded {
+	if l == nil || len(l.offered) == 0 || (!r.rules.computer && !r.rules.toolSearch && !r.FineToolStreaming()) || l.guarded {
 		return nil
 	}
 	tools := make([]any, 0, len(l.offered))
