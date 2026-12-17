@@ -8,8 +8,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 )
 
-// For requests that need local conversion, release the real message_start
-// immediately. Validate and assemble later blocks before emitting the result.
+// Validate and assemble blocks that need local conversion before emitting them.
 type localStream struct {
 	source  Response
 	message object
@@ -65,7 +64,27 @@ func (r *Response) StreamEvent(event string, data []byte) ([]byte, error) {
 	if err := r.Check(event, data); err != nil {
 		return nil, err
 	}
-	return r.ClientUsage(event, data), nil
+	wire := r.ClientUsage(event, data)
+	// A forced call can end with just a start and heartbeats. Wait for
+	// content before committing its ID and usage to the client.
+	if r.CanRecoverTool() {
+		switch event {
+		case "message_start":
+			r.pendingStart = string(wire)
+			return nil, nil
+		case "ping":
+			if r.next == 0 && !r.stopping {
+				return nil, nil
+			}
+		}
+	}
+	return wire, nil
+}
+
+func (r *Response) TakePendingStart() string {
+	start := r.pendingStart
+	r.pendingStart = ""
+	return start
 }
 
 func (s *localStream) accumulate(event string, data []byte) error {

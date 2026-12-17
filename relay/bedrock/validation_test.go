@@ -128,9 +128,13 @@ func TestBedrockOptIn(t *testing.T) {
 }
 
 func onePageDocument() string {
+	return pdfWithText("Paris")
+}
+
+func pdfWithText(text string) string {
 	var b strings.Builder
 	b.WriteString("%PDF-1.4\n")
-	const stream = "BT /F1 12 Tf 72 700 Td (Paris) Tj ET"
+	stream := fmt.Sprintf("BT /F1 12 Tf 72 700 Td <%x> Tj ET", text)
 	var offsets []int
 	for i, object := range []string{
 		"<< /Type /Catalog /Pages 2 0 R >>",
@@ -149,6 +153,96 @@ func onePageDocument() string {
 	}
 	fmt.Fprintf(&b, "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
 	return base64.StdEncoding.EncodeToString([]byte(b.String()))
+}
+
+func TestBedrockPDFRelay(t *testing.T) {
+	messagesRelayFixture(t)
+	const question = "What title is printed on the attached PDF?"
+	const unsupported = "PDF documents are not supported"
+	const invalid = "invalid PDF content"
+	for _, tc := range []struct {
+		model, title string
+		channel      int
+		rejection    string
+	}{
+		{"claude-opus-4-8", "Annual Survey Results", constant.ChannelTypeAnthropic, ""},
+		{"claude-opus-4-7", "Coastal Observation Log", constant.ChannelTypeAws, ""},
+		{"claude-sonnet-4-6", "Harbor Schedule", constant.ChannelTypeAnthropic, unsupported},
+		{"claude-haiku-5-5", "June Planning Notes", constant.ChannelTypeOpenAI, ""},
+		{"claude-custom", "Archive Index", constant.ChannelTypeAnthropic, ""},
+		{"claude-sonnet-5", "Research Notes", constant.ChannelTypeAnthropic, invalid},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			file := pdfWithText(tc.title)
+			body := fmt.Sprintf(`{"model":%q,"max_tokens":128,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":%q}},{"type":"text","text":%q}]}]}`, tc.model, file, question)
+			var attempts atomic.Int32
+			handler := http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				attempt := attempts.Add(1)
+				assert.Empty(t, request.Header.Get("anthropic-beta"))
+				var sent map[string]any
+				assert.NoError(t, common.DecodeJson(request.Body, &sent))
+				raw, err := common.Marshal(sent)
+				assert.NoError(t, err)
+				wire := ojson.ParseBytes(raw)
+				w.Header().Set("Content-Type", "application/json")
+				if attempt == 1 && tc.channel != constant.ChannelTypeOpenAI {
+					assert.JSONEq(t, ojson.Parse(body).Get("messages").Raw, wire.Get("messages").Raw)
+					if tc.rejection != "" {
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = fmt.Fprintf(w, `{"type":"error","error":{"type":"invalid_request_error","message":%q}}`, tc.rejection)
+						return
+					}
+				} else {
+					messages := wire.Get("messages").Array()
+					if assert.NotEmpty(t, messages) {
+						last := messages[len(messages)-1]
+						assert.Equal(t, "user", last.Get("role").Str)
+						assert.Contains(t, last.Raw, `Begin attached PDF 1\nPage 1\n`+tc.title+`\nEnd attached PDF 1`)
+						assert.Contains(t, last.Raw, question)
+						assert.Less(t, strings.Index(last.Raw, tc.title), strings.Index(last.Raw, question))
+					}
+					assert.NotContains(t, string(raw), file)
+				}
+				if tc.channel == constant.ChannelTypeOpenAI {
+					_, _ = fmt.Fprintf(w, `{"id":"chat_1","object":"chat.completion","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"prompt_tokens":51,"completion_tokens":4}}`, tc.model, tc.title)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"type":"message","id":"msg_pdf","model":%q,"role":"assistant","content":[{"type":"text","text":%q}],"stop_reason":"end_turn","usage":{"input_tokens":51,"output_tokens":4}}`, tc.model, tc.title)
+			})
+			c, w := messages(t, body, true)
+			var upstream *httptest.Server
+			if tc.channel == constant.ChannelTypeAws {
+				upstream = httptest.NewTLSServer(handler)
+				client := http.DefaultClient
+				http.DefaultClient = upstream.Client()
+				t.Cleanup(func() { http.DefaultClient = client })
+				common.SetContextKey(c, constant.ContextKeyChannelKey, "test-api-key|us-east-1")
+				common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{AwsApiType: dto.AwsApiTypeMantle})
+			} else {
+				upstream = httptest.NewServer(handler)
+			}
+			defer upstream.Close()
+			common.SetContextKey(c, constant.ContextKeyChannelType, tc.channel)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, tc.model)
+			req, err := helper.GetAndValidateClaudeRequest(c)
+			require.NoError(t, err)
+			apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, req))
+			if tc.rejection == unsupported {
+				assert.EqualValues(t, 2, attempts.Load())
+			} else {
+				assert.EqualValues(t, 1, attempts.Load())
+			}
+			if tc.rejection == invalid {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+				assert.Empty(t, w.Body.String())
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.Equal(t, tc.title, ojson.Parse(w.Body.String()).Get("content.0.text").Str)
+		})
+	}
 }
 
 func TestBedrockContentAndCapabilities(t *testing.T) {
@@ -824,6 +918,73 @@ func TestBedrockForcedComputerTool(t *testing.T) {
 	assert.Equal(t, "computer", ojson.Parse(w.Body.String()).Get("content.0.toolset_name").Str)
 }
 
+func TestBedrockComputerToolRecovery(t *testing.T) {
+	messagesRelayFixture(t)
+	for _, tc := range []struct {
+		model, choice, member string
+		stream                bool
+	}{
+		{"claude-sonnet-4-6", `{"type":"tool","name":"screenshot"}`, "screenshot", false},
+		{"claude-haiku-4-5-20251001", `{"type":"any"}`, "cursor_position", true},
+		{"claude-opus-5-5", `{"type":"tool","name":"cursor_position"}`, "cursor_position", false},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			var attempts atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				var sent map[string]any
+				assert.NoError(t, common.DecodeJson(req.Body, &sent))
+				raw, err := common.Marshal(sent)
+				assert.NoError(t, err)
+				wire := ojson.ParseBytes(raw)
+				assert.Equal(t, tc.model, wire.Get("model").Str)
+				assert.Empty(t, req.Header.Get("anthropic-beta"))
+				assert.NotContains(t, string(raw), `"name":"left_click"`)
+				if attempts.Add(1) == 2 {
+					sendToolAnswer(t, w, wire, tc.member, gin.H{})
+					return
+				}
+				assert.JSONEq(t, tc.choice, wire.Get("tool_choice").Raw)
+				assert.Contains(t, wire.Get("tools").Raw, `"name":"`+tc.member+`"`)
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: %s\n\n",
+						strings.Replace(fineToolStart, "claude-opus-4-8", tc.model, 1),
+						`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+						`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"plain text only"}}`)
+					_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: %s\n\n",
+						`{"type":"content_block_stop","index":0}`,
+						`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`,
+						`{"type":"message_stop"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"id":"msg_empty","model":%q,"type":"message","role":"assistant","content":[],"stop_reason":"end_turn","usage":{"input_tokens":20,"output_tokens":0}}`, tc.model)
+			}))
+			defer upstream.Close()
+			body := fmt.Sprintf(`{"model":%q,"max_tokens":512,"stream":%t,"messages":[{"role":"user","content":"read the screen"}],"tools":[{"type":"computer_toolset_20260801","configs":{"left_click":{"enabled":false}}}],"tool_choice":%s}`, tc.model, tc.stream, tc.choice)
+			c, w := messages(t, body, true)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, tc.model)
+			request, err := helper.GetAndValidateClaudeRequest(c)
+			require.NoError(t, err)
+			require.Nil(t, relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, request)))
+			assert.EqualValues(t, 2, attempts.Load())
+			result := w.Body.String()
+			assert.Contains(t, result, `"name":"`+tc.member+`"`)
+			assert.Contains(t, result, `"toolset_name":"computer"`)
+			assert.Contains(t, result, `"stop_reason":"tool_use"`)
+			assert.NotContains(t, result, "plain text only")
+			if tc.stream {
+				assert.Equal(t, 1, strings.Count(result, "event: message_start"))
+				assert.Equal(t, 1, strings.Count(result, "event: message_stop"))
+			} else {
+				assert.Equal(t, "msg_retry", ojson.Parse(result).Get("id").Str)
+			}
+		})
+	}
+}
+
 func TestBedrockStreamComputerChoice(t *testing.T) {
 	c, w, check, req := localMessages(t, `{"model":"claude-opus-4-8","max_tokens":512,"stream":true,"messages":[{"role":"user","content":"capture the screen"}],"tools":[{"type":"computer_toolset_20260801"}],"tool_choice":{"type":"any"}}`, "")
 	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
@@ -1283,10 +1444,36 @@ const fineToolBeta = "fine-grained-tool-streaming-2025-05-14"
 const fineToolBody = `{"model":"claude-opus-4-8","max_tokens":1024,"stream":true,"messages":[{"role":"user","content":"save my note"}],"tools":[{"name":"save_note","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},{"name":"other","input_schema":{"type":"object"},"eager_input_streaming":false}],"tool_choice":{"type":"tool","name":"save_note","disable_parallel_tool_use":true}}`
 const fineToolStart = `{"type":"message_start","message":{"type":"message","id":"msg_a","role":"assistant","model":"claude-opus-4-8","content":[],"usage":{"input_tokens":543,"output_tokens":0}}}`
 
+func messagesRelayFixture(t *testing.T) {
+	t.Helper()
+	batch, log, timeout := common.BatchUpdateEnabled, common.LogConsumeEnabled, constant.StreamingTimeout
+	common.BatchUpdateEnabled, common.LogConsumeEnabled, constant.StreamingTimeout = true, false, 30
+	t.Cleanup(func() {
+		common.BatchUpdateEnabled, common.LogConsumeEnabled, constant.StreamingTimeout = batch, log, timeout
+	})
+}
+
+func sendToolAnswer(t *testing.T, w http.ResponseWriter, wire ojson.Result, name string, input gin.H) {
+	t.Helper()
+	assert.False(t, wire.Get("stream").Bool())
+	assert.False(t, wire.Get("tools").Exists())
+	assert.False(t, wire.Get("tool_choice").Exists())
+	system := wire.Get("system").Str
+	assert.Contains(t, system, `"name":"`+name+`"`)
+	nonce := regexp.MustCompile(`"call":"([^"]+)"`).FindStringSubmatch(system)
+	if !assert.Len(t, nonce, 2) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	call, err := common.Marshal(gin.H{"call": nonce[1], "name": name, "input": input})
+	assert.NoError(t, err)
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = fmt.Fprintf(w, `{"type":"message","role":"assistant","id":"msg_retry","model":%q,"content":[{"type":"text","text":%q}],"stop_reason":"end_turn","usage":{"input_tokens":63,"output_tokens":129}}`, wire.Get("model").Str, call)
+}
+
 func TestBedrockFineToolRequest(t *testing.T) {
-	timeout := constant.StreamingTimeout
-	constant.StreamingTimeout = 30
-	t.Cleanup(func() { constant.StreamingTimeout = timeout })
+	messagesRelayFixture(t)
+	note := strings.Repeat("long text ", 100) + "\n\"end\""
 	var attempts atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var sent map[string]any
@@ -1294,11 +1481,18 @@ func TestBedrockFineToolRequest(t *testing.T) {
 		raw, err := common.Marshal(sent)
 		assert.NoError(t, err)
 		wire := ojson.ParseBytes(raw)
+		attempt := attempts.Add(1)
+		if attempt == 3 {
+			assert.Empty(t, req.Header.Get("anthropic-beta"))
+			assert.NotContains(t, wire.Get("system").Str, `"name":"other"`)
+			sendToolAnswer(t, w, wire, "save_note", gin.H{"text": note})
+			return
+		}
 		assert.True(t, wire.Get("stream").Bool())
 		assert.Equal(t, "save_note", wire.Get("tools.0.name").Str)
 		assert.Equal(t, "string", wire.Get("tools.0.input_schema.properties.text.type").Str)
 		assert.JSONEq(t, ojson.Parse(fineToolBody).Get("tool_choice").Raw, wire.Get("tool_choice").Raw)
-		if attempts.Add(1) == 1 {
+		if attempt == 1 {
 			assert.Equal(t, fineToolBeta, req.Header.Get("anthropic-beta"))
 			assert.Equal(t, "true", wire.Get("tools.0.eager_input_streaming").Raw)
 			assert.Equal(t, "false", wire.Get("tools.1.eager_input_streaming").Raw)
@@ -1328,13 +1522,94 @@ func TestBedrockFineToolRequest(t *testing.T) {
 	request, err := helper.GetAndValidateClaudeRequest(c)
 	require.NoError(t, err)
 	apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, request))
-	require.NotNil(t, apiErr)
-	assert.Contains(t, apiErr.Error(), "required tool")
-	assert.Contains(t, w.Body.String(), "message_start")
-	assert.NotContains(t, w.Body.String(), "end_turn")
-	assert.NotContains(t, w.Body.String(), "message_stop")
-	assert.EqualValues(t, 2, attempts.Load())
+	require.Nil(t, apiErr)
+	body := w.Body.String()
+	assert.Equal(t, 1, strings.Count(body, "event: message_start"))
+	assert.Equal(t, 1, strings.Count(body, "event: message_stop"))
+	assert.Contains(t, body, `"id":"msg_retry"`)
+	assert.NotContains(t, body, "msg_a")
+	assert.NotContains(t, body, "event: error")
+	assert.Contains(t, body, `"name":"save_note"`)
+	assert.Contains(t, body, `"stop_reason":"tool_use"`)
+	assert.Greater(t, strings.Count(body, "input_json_delta"), 1)
+	var args strings.Builder
+	for line := range strings.SplitSeq(body, "\n") {
+		if data, ok := strings.CutPrefix(line, "data: "); ok {
+			args.WriteString(ojson.Parse(data).Get("delta.partial_json").Str)
+		}
+	}
+	require.True(t, ojson.Valid(args.String()))
+	assert.Equal(t, note, ojson.Parse(args.String()).Get("text").Str)
+	assert.EqualValues(t, 3, attempts.Load())
 	assert.NotContains(t, request.GetTools()[0], "eager_input_streaming")
+}
+
+func TestBedrockNativeToolRecovery(t *testing.T) {
+	messagesRelayFixture(t)
+	for _, tc := range []struct {
+		model, reason, content string
+		attempts               int32
+		wantError              string
+	}{
+		{"claude-sonnet-4-5", "", "", 2, ""},
+		{"claude-fable-5-2", "end_turn", "[]", 2, ""},
+		{"claude-mythos-5-2", "end_turn", "[]", 2, "required tool"},
+		{"claude-sonnet-5-5", "refusal", "[]", 1, ""},
+		{"claude-haiku-5-5", "max_tokens", "[]", 1, ""},
+		{"claude-opus-4-7", "tool_use", `[{"type":"tool_use","name":"other","input":{},"id":"toolu_bad"}]`, 1, "tool_choice"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			var attempts atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				var sent map[string]any
+				assert.NoError(t, common.DecodeJson(req.Body, &sent))
+				raw, err := common.Marshal(sent)
+				assert.NoError(t, err)
+				wire := ojson.ParseBytes(raw)
+				if attempts.Add(1) == 2 && tc.wantError == "" {
+					sendToolAnswer(t, w, wire, "store_entry", gin.H{"text": "value"})
+					return
+				}
+				if tc.reason == "" {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: %s\n\n",
+						strings.Replace(fineToolStart, "claude-opus-4-8", tc.model, 1),
+						`{"type":"ping"}`, `{"type":"message_stop"}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"id":"msg_first","model":%q,"type":"message","role":"assistant","content":%s,"stop_reason":%q,"usage":{"input_tokens":15,"output_tokens":1}}`, tc.model, tc.content, tc.reason)
+			}))
+			defer upstream.Close()
+			body := strings.NewReplacer("claude-opus-4-8", tc.model, "save_note", "store_entry").Replace(fineToolBody)
+			c, w := messages(t, body, true)
+			c.Request.Header.Set("anthropic-beta", fineToolBeta)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, tc.model)
+			request, err := helper.GetAndValidateClaudeRequest(c)
+			require.NoError(t, err)
+			apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, request))
+			assert.Equal(t, tc.attempts, attempts.Load())
+			if tc.wantError != "" {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+				assert.Contains(t, apiErr.Error(), tc.wantError)
+				assert.Empty(t, w.Body.String())
+				return
+			}
+			require.Nil(t, apiErr)
+			if tc.attempts == 2 {
+				assert.Contains(t, w.Body.String(), `"name":"store_entry"`)
+				assert.Equal(t, 1, strings.Count(w.Body.String(), "event: message_start"))
+				assert.Equal(t, 1, strings.Count(w.Body.String(), "event: message_stop"))
+				assert.Contains(t, w.Body.String(), `"stop_reason":"tool_use"`)
+				assert.NotContains(t, w.Body.String(), "msg_first")
+			} else {
+				assert.Contains(t, w.Body.String(), `"stop_reason":"`+tc.reason+`"`)
+			}
+		})
+	}
 }
 
 func TestBedrockFineToolStream(t *testing.T) {
@@ -1417,26 +1692,37 @@ func TestBedrockFineToolChatRequest(t *testing.T) {
 		raw, err := common.Marshal(sent)
 		assert.NoError(t, err)
 		wire := ojson.ParseBytes(raw)
-		assert.True(t, wire.Get("stream").Bool())
-		assert.Equal(t, "save_note", wire.Get("tools.0.function.name").Str)
-		assert.Equal(t, "string", wire.Get("tools.0.function.parameters.properties.text.type").Str)
-		assert.JSONEq(t, `{"type":"function","function":{"name":"save_note"}}`, wire.Get("tool_choice").Raw)
+		name := "screenshot"
+		if wire.Get("stream").Bool() {
+			name = "save_note"
+			assert.Equal(t, "string", wire.Get("tools.0.function.parameters.properties.text.type").Str)
+		}
+		assert.Equal(t, name, wire.Get("tools.0.function.name").Str)
+		assert.Equal(t, "object", wire.Get("tools.0.function.parameters.type").Str)
+		assert.JSONEq(t, fmt.Sprintf(`{"type":"function","function":{"name":%q}}`, name), wire.Get("tool_choice").Raw)
 		assert.Equal(t, "false", wire.Get("parallel_tool_calls").Raw)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = fmt.Fprint(w, `{"error":{"message":"invalid request"}}`)
 	}))
 	defer upstream.Close()
-	c, _ := messages(t, fineToolBody, true)
-	c.Request.Header.Set("anthropic-beta", fineToolBeta)
-	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
-	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
-	common.SetContextKey(c, constant.ContextKeyOriginalModel, "claude-opus-4-8")
-	request, err := helper.GetAndValidateClaudeRequest(c)
-	require.NoError(t, err)
-	apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, request))
-	require.NotNil(t, apiErr)
-	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	for _, tc := range []struct{ body, beta string }{
+		{fineToolBody, fineToolBeta},
+		{`{"model":"claude-sonnet-5","max_tokens":512,"messages":[{"role":"user","content":"capture the screen"}],"tools":[{"type":"computer_toolset_20260801"}],"tool_choice":{"type":"tool","name":"screenshot","disable_parallel_tool_use":true}}`, ""},
+	} {
+		c, _ := messages(t, tc.body, true)
+		if tc.beta != "" {
+			c.Request.Header.Set("anthropic-beta", tc.beta)
+		}
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, ojson.Parse(tc.body).Get("model").Str)
+		request, err := helper.GetAndValidateClaudeRequest(c)
+		require.NoError(t, err)
+		apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, request))
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	}
 }
 
 func TestBedrockStrictToolStream(t *testing.T) {

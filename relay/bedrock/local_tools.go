@@ -231,6 +231,20 @@ func (r *Response) FineToolStreaming() bool {
 	return r.stream && r.rules != nil && r.rules.fineToolStreaming
 }
 
+func (r *Response) ComputerTools() bool {
+	return r.rules != nil && r.rules.computer
+}
+
+func (r *Response) CanRecoverTool() bool {
+	return (r.ComputerTools() || r.FineToolStreaming()) && r.rules.requiredTool != "" &&
+		!r.SafeguardsRequested() && !r.rules.toolSearch && !r.rules.codeExecution
+}
+
+// A provider error with similar wording must never trigger another inference.
+func (r *Response) MissingRequiredTool() bool {
+	return r.CanRecoverTool() && r.next == 0 && (r.err == errMissingTool || r.err == errEmptyMessage)
+}
+
 // Apply the legacy beta default on the native attempt only. Keep each
 // schema's original key order and any explicit per-tool opt-out.
 func (r *Response) ApplyToolStreaming(req *dto.ClaudeRequest) error {

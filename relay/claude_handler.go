@@ -99,7 +99,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	}
 
 	if !validate {
-		return relayClaudeAttempt(c, info, adaptor, request, false)
+		return sendClaudeRequest(c, info, adaptor, request, false, false)
 	}
 	check := bedrock.Begin(c, info.UpstreamModelName, info.IsStream)
 	defer bedrock.End(c)
@@ -107,7 +107,8 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	c.Header("X-New-API-Bedrock-Compatibility", "local")
 	c.Writer.Header().Add("Access-Control-Expose-Headers", "X-New-API-Bedrock-Compatibility, X-New-API-Bedrock-Mode, X-New-API-Upstream-Format, X-New-API-Upstream-Headers-Ms, X-New-API-First-Event-Ms, X-New-API-Received-Input-Tokens, X-New-API-Input-Token-Estimate, X-New-API-Prompt-Cache, X-New-API-Local-Cache-Read-Tokens, X-New-API-Local-Cache-Write-Tokens")
 	nativeMessages := info.ChannelType == constant.ChannelTypeAnthropic ||
-		(info.ChannelType == constant.ChannelTypeAws && (check.FineToolStreaming() || check.ThinkingOff() || check.SafeguardsRequested()))
+		(info.ChannelType == constant.ChannelTypeAws && (check.HasPDF() || check.FineToolStreaming() || check.ThinkingOff() || check.SafeguardsRequested())) ||
+		(info.ChannelType == constant.ChannelTypeVertexAi && check.HasPDF() && !check.SafeguardsRequested())
 	if nativeMessages && check.CanRelayMessages(request) {
 		if err := check.CachePrefixes(); err != nil {
 			return newConvertRequestFailedError(c, info, err)
@@ -122,48 +123,66 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		if err := check.ApplyToolStreaming(native); err != nil {
 			return newConvertRequestFailedError(c, info, err)
 		}
-		stream := info.IsStream
 		c.Header("X-New-API-Bedrock-Mode", "native")
-		apiErr := relayClaudeAttempt(c, info, adaptor, native, true)
-		if apiErr == nil || apiErr.StatusCode != http.StatusBadRequest || c.Writer.Written() || !check.ExtensionRejected(apiErr.Error()) {
+		if fallback, apiErr := tryClaudeMessages(c, info, adaptor, native, true); !fallback {
 			return apiErr
 		}
-		info.IsStream = stream
 	}
 	c.Header("X-New-API-Bedrock-Mode", "local")
-	return relayClaudeAttempt(c, info, adaptor, request, false)
-}
-
-func relayClaudeAttempt(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, request *dto.ClaudeRequest, native bool) (newAPIError *types.NewAPIError) {
-	check := bedrock.Current(c)
-	validate := check != nil
-	if validate && !native {
-		if err := check.Prepare(request, info.GetEstimatePromptTokens(), requestplugin.PDFTextPages); err != nil {
-			return types.WithClaudeError(types.ClaudeError{Type: "invalid_request_error", Message: err.Error()}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
-		}
-		// Local extensions have been consumed. Keep the original headers and
-		// streaming preference intact for retries on other channels.
-		headers, stream, beta := c.Request.Header, info.IsStream, info.IsClaudeBetaQuery
-		c.Request.Header = headers.Clone()
-		c.Request.Header.Del("Anthropic-Beta")
-		info.IsClaudeBetaQuery = false
-		info.IsStream = request.IsStream(c.Request)
-		defer func() {
-			c.Request.Header, info.IsStream, info.IsClaudeBetaQuery = headers, stream, beta
-		}()
-		check.InputHeaders(c.Writer.Header())
-		if info.ChannelType == constant.ChannelTypeAnthropic ||
-			check.FineToolStreaming() && (info.ChannelType == constant.ChannelTypeAws || info.ChannelType == constant.ChannelTypeOpenAI) {
-			if typed := check.ClientTools(request); typed != nil {
-				apiErr := sendClaudeRequest(c, info, adaptor, typed, validate, native)
-				if apiErr == nil || apiErr.StatusCode != http.StatusBadRequest || c.Writer.Written() || !check.ExtensionRejected(apiErr.Error()) {
-					return apiErr
-				}
-				info.IsStream = request.IsStream(c.Request)
+	if err := check.Prepare(request, info.GetEstimatePromptTokens(), requestplugin.PDFTextPages); err != nil {
+		return types.WithClaudeError(types.ClaudeError{Type: "invalid_request_error", Message: err.Error()}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	// Local extensions have been consumed. Keep the original headers and
+	// streaming preference intact for retries on other channels.
+	headers, stream, beta := c.Request.Header, info.IsStream, info.IsClaudeBetaQuery
+	c.Request.Header = headers.Clone()
+	c.Request.Header.Del("Anthropic-Beta")
+	info.IsClaudeBetaQuery = false
+	info.IsStream = request.IsStream(c.Request)
+	defer func() {
+		c.Request.Header, info.IsStream, info.IsClaudeBetaQuery = headers, stream, beta
+	}()
+	check.InputHeaders(c.Writer.Header())
+	typedChannel := info.ChannelType == constant.ChannelTypeAnthropic
+	switch info.ChannelType {
+	case constant.ChannelTypeAws, constant.ChannelTypeOpenAI, constant.ChannelTypeVertexAi:
+		typedChannel = check.FineToolStreaming() || check.ComputerTools()
+	}
+	if typedChannel && !check.MissingRequiredTool() {
+		if typed := check.ClientTools(request); typed != nil {
+			if fallback, apiErr := tryClaudeMessages(c, info, adaptor, typed, false); !fallback {
+				return apiErr
 			}
 		}
 	}
-	return sendClaudeRequest(c, info, adaptor, request, validate, native)
+	if check.MissingRequiredTool() {
+		// One final inference using the prepared, nonce-bound tool protocol.
+		// Validate the complete reply before emitting any client tool arguments.
+		check.BeginToolFallback(c)
+		request.Stream = new(false)
+		info.IsStream = false
+		info.StreamStatus = nil
+		info.ClaudeConvertInfo = &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone}
+	}
+	return sendClaudeRequest(c, info, adaptor, request, true, false)
+}
+
+func tryClaudeMessages(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, request *dto.ClaudeRequest, native bool) (fallback bool, apiErr *types.NewAPIError) {
+	check := bedrock.Current(c)
+	if info.IsStream && check.CanRecoverTool() && !info.DisablePing {
+		info.DisablePing = true
+		defer func() { info.DisablePing = false }()
+	}
+	stream, model := info.IsStream, info.UpstreamModelName
+	apiErr = sendClaudeRequest(c, info, adaptor, request, true, native)
+	if apiErr == nil || c.Writer.Written() || c.Request.Context().Err() != nil {
+		return false, apiErr
+	}
+	if check.MissingRequiredTool() || apiErr.StatusCode == http.StatusBadRequest && check.ExtensionRejected(apiErr.Error()) {
+		info.IsStream, info.UpstreamModelName = stream, model
+		return true, nil
+	}
+	return false, apiErr
 }
 
 func sendClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, request *dto.ClaudeRequest, validate, native bool) (newAPIError *types.NewAPIError) {

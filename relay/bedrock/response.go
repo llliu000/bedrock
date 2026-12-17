@@ -29,6 +29,7 @@ type Response struct {
 	structuredText          strings.Builder
 	compactionSeen          bool
 	toolCalled              bool
+	pendingStart            string
 	executionID             string
 	signatures              map[string]bool
 	next                    int
@@ -45,17 +46,27 @@ type streamBlock struct {
 
 const responseKey = "bedrock.messages.response"
 
+var (
+	errMissingTool  = errors.New("upstream did not supply a required tool call")
+	errEmptyMessage = errors.New("empty stream ended without message_delta")
+)
+
 func Begin(c *gin.Context, model string, stream bool) *Response {
 	value, _ := c.Get("bedrock.validated")
 	rules, _ := value.(*requestRules)
 	r := &Response{
-		rules: rules,
-		model: modelID(model), stream: stream,
-		blocks:     make(map[int]*streamBlock),
-		signatures: make(map[string]bool),
+		rules: rules, model: modelID(model), stream: stream,
+		blocks: make(map[int]*streamBlock), signatures: make(map[string]bool),
 	}
 	c.Set(responseKey, r)
 	return r
+}
+
+// Keep the prepared local tool permissions and the request's cache scope.
+func (r *Response) BeginToolFallback(c *gin.Context) {
+	next := Begin(c, r.model, r.stream)
+	next.local, next.cache = r.local, r.cache
+	next.scope, next.start = r.scope, r.start
 }
 
 func Current(c *gin.Context) *Response {
@@ -109,12 +120,13 @@ func (r *Response) message(obj ojson.Result) error {
 		}
 		r.next++
 	}
-	if !r.stream {
-		if err := r.stop(obj.Get("stop_reason").Str); err != nil {
-			return err
-		}
+	if err := r.usage(obj.Get("usage"), true); err != nil {
+		return err
 	}
-	return r.usage(obj.Get("usage"), true)
+	if !r.stream {
+		return r.stop(obj.Get("stop_reason").Str)
+	}
+	return nil
 }
 
 func (r *Response) block(block ojson.Result) (*streamBlock, error) {
@@ -226,7 +238,10 @@ func (r *Response) stop(reason string) error {
 	}
 	if r.rules.fineToolStreaming && r.rules.requiredTool != "" && (reason == "end_turn" || reason == "tool_use") {
 		if !r.toolCalled {
-			return errors.New("upstream did not supply a required tool call")
+			if reason == "end_turn" && r.next == 0 {
+				return errMissingTool
+			}
+			return errors.New("missing required tool block in upstream response")
 		}
 		if reason != "tool_use" {
 			return errors.New("expected tool_use stop_reason for a required tool call")
@@ -273,6 +288,9 @@ func (r *Response) event(event string, obj ojson.Result) error {
 		r.done = true
 		return nil
 	}
+	if event == "message_stop" && r.next == 0 {
+		return errEmptyMessage
+	}
 	if r.stopping {
 		return errors.New("expected message_stop")
 	}
@@ -280,11 +298,14 @@ func (r *Response) event(event string, obj ojson.Result) error {
 		if len(r.blocks) != 0 || obj.Get("delta.stop_reason").Str == "" {
 			return errors.New("invalid message_delta")
 		}
+		if err := r.usage(obj.Get("usage"), false); err != nil {
+			return err
+		}
 		if err := r.stop(obj.Get("delta.stop_reason").Str); err != nil {
 			return err
 		}
 		r.stopping = true
-		return r.usage(obj.Get("usage"), false)
+		return nil
 	}
 	index, err := strconv.Atoi(obj.Get("index").Raw)
 	if err != nil || index < 0 {

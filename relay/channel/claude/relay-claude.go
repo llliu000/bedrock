@@ -144,6 +144,10 @@ func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data st
 		if err := helper.ClaudeChunkData(c, claudeResponse, data); err != nil {
 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 		}
+		// A local tool conversion may still be holding the entire message.
+		if !c.Writer.Written() {
+			return nil
+		}
 		s.started = true
 		// In the native format the entire block is forwarded, including
 		// server-side tool calls that are hidden in Chat Completions.

@@ -42,6 +42,14 @@ func (r *Response) Normalize(data []byte) []byte {
 		}
 	}
 	if r.err = r.local.answer(msg); r.err != nil {
+		if r.err == errMissingTool && r.CanRecoverTool() {
+			// Only retry a valid assistant response. A malformed response,
+			// mismatched model or invalid usage is a protocol error.
+			source := Response{model: r.model, signatures: make(map[string]bool)}
+			if err := source.Check("", data); err != nil {
+				r.err = err
+			}
+		}
 		return nil
 	}
 	if r.rules.format != nil && msg["stop_reason"] == "end_turn" {
@@ -270,7 +278,10 @@ func (l *localRequest) answer(msg object) error {
 		out = append(out, b)
 	}
 	if !called && l.forced != "" && msg["stop_reason"] == "end_turn" {
-		return errors.New("upstream did not supply a required tool call")
+		return errMissingTool
+	}
+	if !called && l.forced != "" && msg["stop_reason"] == "tool_use" {
+		return errors.New("missing required tool block in upstream response")
 	}
 	if out != nil {
 		msg["content"] = out

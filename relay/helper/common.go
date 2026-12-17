@@ -226,14 +226,8 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 	if err != nil {
 		common.SysError(common.LogText("error marshalling stream response: %s", err.Error()))
 	} else {
-		if check := bedrock.Current(c); check != nil && resp.Type != "error" {
-			jsonData, err = check.StreamEvent(resp.Type, jsonData)
-			if err != nil || jsonData == nil {
-				return err
-			}
-			if resp.Type == "message_start" && !c.Writer.Written() {
-				check.MessageHeaders(c.Writer.Header())
-			}
+		if bedrock.Current(c) != nil && resp.Type != "error" {
+			return ClaudeChunkData(c, resp, string(jsonData))
 		}
 		c.Render(-1, common.CustomEvent{Data: fmt.Sprintf("event: %s\n", resp.Type)})
 		c.Render(-1, common.CustomEvent{Data: "data: " + string(jsonData)})
@@ -249,8 +243,14 @@ func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) error
 			return err
 		}
 		data = string(wire)
-		if resp.Type == "message_start" && !c.Writer.Written() {
+		start := check.TakePendingStart()
+		if (resp.Type == "message_start" || start != "") && !c.Writer.Written() {
 			check.MessageHeaders(c.Writer.Header())
+		}
+		if start != "" {
+			if err := writeStreamEvent(c, "message_start", start); err != nil {
+				return err
+			}
 		}
 	}
 	return writeStreamEvent(c, resp.Type, data)
