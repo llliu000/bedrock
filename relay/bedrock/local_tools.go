@@ -259,7 +259,7 @@ func (r *Response) ApplyToolStreaming(req *dto.ClaudeRequest) error {
 // Hidden definitions and provider-specific toolset fields stay at the gateway.
 func (r *Response) ClientTools(req *dto.ClaudeRequest) *dto.ClaudeRequest {
 	l := r.local
-	if l == nil || len(l.offered) == 0 || (!r.rules.computer && !r.rules.toolSearch && !r.FineToolStreaming()) || l.guarded {
+	if l == nil || len(l.offered) == 0 || (!r.rules.computer && !r.rules.toolSearch && !r.FineToolStreaming()) {
 		return nil
 	}
 	tools := make([]any, 0, len(l.offered))

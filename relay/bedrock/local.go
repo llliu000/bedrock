@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,26 +20,26 @@ type object = map[string]any
 // State is per attempt. Never store reduced messages, tool permissions or
 // generated output on the original request shared by retries.
 type localRequest struct {
-	offered                    []object
-	promptEnd                  int
-	explain                    bool
-	discovery                  []any
-	autoCompact                bool
-	instructions               string
-	thinking, omitThinking     bool
-	scope, prefix              string
-	summary, explicit, guarded bool
-	compact                    string
-	changes                    []object
-	applied                    []object
-	dropped                    []object
-	definitions                map[string]object
-	removed, loaded            map[string]bool
-	search, forced, nonce      string
-	citations                  []sourcePage
-	readPDF                    func([]byte, time.Time) ([]string, error)
-	deadline                   time.Time
-	docs, bytes                int
+	offered                []object
+	promptEnd              int
+	explain                bool
+	discovery              []any
+	autoCompact            bool
+	instructions           string
+	thinking, omitThinking bool
+	scope, prefix          string
+	summary, explicit      bool
+	compact                string
+	changes                []object
+	applied                []object
+	dropped                []object
+	definitions            map[string]object
+	removed, loaded        map[string]bool
+	search, forced, nonce  string
+	citations              []sourcePage
+	readPDF                func([]byte, time.Time) ([]string, error)
+	deadline               time.Time
+	docs, bytes            int
 }
 
 type sourcePage struct {
@@ -73,12 +74,25 @@ func (r *Response) ThinkingOff() bool {
 	return mode == "disabled" || mode == "between_tools"
 }
 
+// A beta header can persist after the client stops requesting review.
+func (r *Response) SafeguardsRequested() bool {
+	return r.rules != nil && r.rules.guarded
+}
+
+// NativeBetas adds the review beta to the outgoing header only.
+func (r *Response) NativeBetas(values []string) []string {
+	if r.SafeguardsRequested() && !r.rules.betas[safeguardBeta] {
+		return slices.Concat(values, []string{safeguardBeta})
+	}
+	return values
+}
+
 // CanRelayMessages keeps native cache checkpoints, structured outputs and
 // streaming intact. Gateway signatures and local edits must stay local.
 func (r *Response) CanRelayMessages(req *dto.ClaudeRequest) bool {
 	if r.rules == nil || r.rules.explicitCompaction || len(req.ContextManagement) != 0 ||
-		len(req.Safeguards) != 0 || r.rules.betas[safeguardBeta] || r.rules.betas["thinking-binding-controls-2026-08-01"] ||
-		r.rules.toolSearch || r.rules.computer || r.rules.codeExecution || r.rules.betas[fallbackBeta] {
+		r.rules.betas["thinking-binding-controls-2026-08-01"] || r.rules.codeExecution || r.rules.betas[fallbackBeta] ||
+		!r.rules.guarded && (r.rules.toolSearch || r.rules.computer) {
 		return false
 	}
 	for _, msg := range req.Messages {
@@ -89,6 +103,12 @@ func (r *Response) CanRelayMessages(req *dto.ClaudeRequest) bool {
 			b, _ := raw.(object)
 			switch b["type"] {
 			case "text", "image":
+			case "tool_use", "tool_result", "server_tool_use", "tool_search_tool_result", "thinking", "redacted_thinking":
+				// Keep native tool IDs and signed history together across turns.
+				sig, _ := b["signature"].(string)
+				if !r.rules.guarded || strings.HasPrefix(sig, "local_v1.") {
+					return false
+				}
 			default:
 				return false
 			}
@@ -100,6 +120,9 @@ func (r *Response) CanRelayMessages(req *dto.ClaudeRequest) bool {
 // ExtensionRejected runs only for a pre-output HTTP 400. Never retry an
 // unrelated client error, a 5xx or a delivered response.
 func (r *Response) ExtensionRejected(message string) bool {
+	if r.SafeguardsRequested() {
+		return false
+	}
 	m := strings.ToLower(message)
 	req := r.rules.request
 	// A mode rejection is final, even when "between_tools" also matches
@@ -122,7 +145,10 @@ func (r *Response) Prepare(req *dto.ClaudeRequest, estimate int, readPDF func([]
 	if r.rules == nil {
 		return errors.New("missing validated Messages request")
 	}
-	l := &localRequest{scope: r.scope, summary: r.rules.explicitCompaction, explicit: r.rules.explicitCompaction, guarded: len(ojson.ParseBytes(req.Safeguards).Array()) > 0,
+	if r.SafeguardsRequested() {
+		return errors.New("safeguards require a native Messages upstream and cannot be applied during local conversion")
+	}
+	l := &localRequest{scope: r.scope, summary: r.rules.explicitCompaction, explicit: r.rules.explicitCompaction,
 		definitions: map[string]object{}, removed: map[string]bool{}, loaded: map[string]bool{}, readPDF: readPDF}
 	r.local = l
 	original := r.rules.request
@@ -272,7 +298,7 @@ func (r *Response) Prepare(req *dto.ClaudeRequest, estimate int, readPDF func([]
 			system.WriteString("\nReturn a JSON object with two strings, public_summary and answer. Give one short user-facing explanation of the facts supporting your answer. Do not include private reasoning. Put the full final response in answer.")
 		}
 	}
-	if r.stream && (l.summary || l.explain || l.compact != "" || l.guarded && len(l.definitions) > 0 || len(l.citations) > 0 || l.nonce != "" || r.rules.format != nil || len(l.applied) > 0 || r.rules.betas["thinking-binding-controls-2026-08-01"]) {
+	if r.stream && (l.summary || l.explain || l.compact != "" || len(l.citations) > 0 || l.nonce != "" || r.rules.format != nil || len(l.applied) > 0 || r.rules.betas["thinking-binding-controls-2026-08-01"]) {
 		r.collect = &localStream{source: Response{stream: true, model: r.model, blocks: make(map[int]*streamBlock), signatures: make(map[string]bool)}}
 	}
 	req.Messages = messages

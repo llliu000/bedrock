@@ -55,7 +55,9 @@ func formatRequest(requestBody io.Reader, requestHeader http.Header) (*AwsClaude
 		}
 		awsClaudeRequest.AnthropicBeta = betaJson
 	}
-	logger.LogJson(context.Background(), "json", awsClaudeRequest)
+	if len(awsClaudeRequest.Safeguards) == 0 {
+		logger.LogJson(context.Background(), "json", awsClaudeRequest)
+	}
 	return &awsClaudeRequest, nil
 }
 

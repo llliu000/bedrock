@@ -52,6 +52,7 @@ type requestRules struct {
 	toolSearch         bool
 	codeExecution      bool
 	fineToolStreaming  bool
+	guarded            bool
 	requiredTool       string
 	fixedEffort        reasoning.Effort
 	model              string
@@ -284,7 +285,9 @@ func (r *requestRules) generation(body ojson.Result, req *dto.ClaudeRequest) err
 		if !guards.IsArray() {
 			return errors.New("safeguards must be an array")
 		}
-		for i, guard := range guards.Array() {
+		entries := guards.Array()
+		r.guarded = len(entries) > 0
+		for i, guard := range entries {
 			if err := fields(guard, "type classifier_context"); err != nil {
 				return fmt.Errorf("safeguards[%d]: %w", i, err)
 			}

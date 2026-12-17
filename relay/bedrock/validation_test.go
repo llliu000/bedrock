@@ -231,7 +231,7 @@ func TestBedrockRejectsWrongModelAfterChannelConversion(t *testing.T) {
 				assert.Empty(t, req.Header.Get("Anthropic-Beta"))
 				var sent map[string]any
 				assert.NoError(t, common.DecodeJson(req.Body, &sent))
-				for _, name := range []string{"output_config", "cache_control", "thinking", "safeguards"} {
+				for _, name := range []string{"output_config", "cache_control", "thinking", "context_management"} {
 					assert.NotContains(t, sent, name)
 				}
 				assert.Contains(t, fmt.Sprint(sent), "JSON schema")
@@ -239,7 +239,7 @@ func TestBedrockRejectsWrongModelAfterChannelConversion(t *testing.T) {
 				_, _ = w.Write([]byte(tc.response))
 			}))
 			defer upstream.Close()
-			c, w := messages(t, `{"model":"claude-opus-4-8","max_tokens":100,"messages":[{"role":"user","content":"hello"}],"cache_control":{"type":"ephemeral"},"thinking":{"type":"adaptive"},"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}},"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]}`, true)
+			c, w := messages(t, `{"model":"claude-opus-4-8","max_tokens":100,"messages":[{"role":"user","content":"hello"}],"cache_control":{"type":"ephemeral"},"thinking":{"type":"adaptive"},"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}},"context_management":{"edits":[]}}`, true)
 			c.Request.Header.Set("Anthropic-Beta", "structured-outputs-2025-11-13")
 			common.SetContextKey(c, constant.ContextKeyChannelType, tc.channel)
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
@@ -254,6 +254,125 @@ func TestBedrockRejectsWrongModelAfterChannelConversion(t *testing.T) {
 			assert.Empty(t, w.Body.String())
 			assert.Equal(t, "structured-outputs-2025-11-13", c.Request.Header.Get("Anthropic-Beta"))
 			assert.Nil(t, bedrock.Current(c))
+		})
+	}
+}
+
+const safeguardsBeta = "dangerous-tool-use-2026-09-03"
+const safeguardsRequest = `{"model":%q,"max_tokens":128,"stream":%t,"messages":[{"role":"user","content":"Check the weather"}],"tools":[{"name":"weather","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"weather"},"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]}`
+
+func TestBedrockSafeguardsForwarding(t *testing.T) {
+	for i, model := range []string{"claude-opus-4-8", "claude-sonnet-5-5", "claude-haiku-4-5", "claude-mythos-5-2", "claude-fable-5-2"} {
+		t.Run(model, func(t *testing.T) {
+			body := fmt.Sprintf(safeguardsRequest, model, true)
+			if i == 1 {
+				body = strings.Replace(body, `"messages":[`, `"messages":[{"role":"user","content":"Paris?"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_previous","name":"weather","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_previous","content":"sunny"}]},`, 1)
+			}
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				calls.Add(1)
+				assert.Equal(t, "/v1/messages", req.URL.Path)
+				assert.Equal(t, "prompt-caching-2024-07-31,"+safeguardsBeta, req.Header.Get("anthropic-beta"))
+				var sent common.RawMessage
+				assert.NoError(t, common.DecodeJson(req.Body, &sent))
+				for _, key := range []string{"model", "messages", "tools", "tool_choice", "safeguards", "stream"} {
+					assert.JSONEq(t, ojson.Get(body, key).Raw, ojson.ParseBytes(sent).Get(key).Raw, key)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"invalid_request_error","message":"unsupported anthropic-beta dangerous-tool-use-2026-09-03"}}`)
+			}))
+			defer upstream.Close()
+			c, _ := messages(t, body, true)
+			c.Request.Header.Add("anthropic-beta", "prompt-caching-2024-07-31")
+			if i != 0 {
+				c.Request.Header.Add("anthropic-beta", safeguardsBeta)
+			}
+			before := c.Request.Header.Clone()
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, model)
+			req, err := helper.GetAndValidateClaudeRequest(c)
+			require.NoError(t, err)
+			apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, req))
+			require.ErrorContains(t, apiErr, "unsupported anthropic-beta")
+			assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+			assert.EqualValues(t, 1, calls.Load())
+			assert.Equal(t, before, c.Request.Header)
+		})
+	}
+}
+
+func TestBedrockSafeguardsRejectLocalConversion(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer upstream.Close()
+	const model = "claude-opus-5-5"
+	c, _ := messages(t, fmt.Sprintf(safeguardsRequest, model, false), true)
+	c.Request.Header.Set("anthropic-beta", safeguardsBeta)
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, model)
+	req, err := helper.GetAndValidateClaudeRequest(c)
+	require.NoError(t, err)
+	apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, req))
+	require.ErrorContains(t, apiErr, "safeguards")
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.Zero(t, calls.Load())
+}
+
+func TestBedrockSafeguardResults(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	const results = `[{"type":"dangerous_tool_use","status":{"type":"completed","tool_uses":{"toolu_real":{"type":"evaluated","outcome":"flagged"}}},"review_id":9007199254740993}]`
+	const reply = `{"type":"message","role":"assistant","model":"claude-sonnet-4-6","id":"msg_test","content":[{"type":"tool_use","id":"toolu_real","name":"weather","input":{}}],"stop_reason":"tool_use","safeguard_results":` + results + `,"usage":{"input_tokens":17,"output_tokens":5}}`
+	for _, stream := range []bool{false, true} {
+		c, w, check, req := localMessages(t, fmt.Sprintf(safeguardsRequest, model, stream), safeguardsBeta)
+		require.True(t, check.CanRelayMessages(req))
+		service.IOCopyBytesGracefully(c, nil, []byte(reply))
+		if stream {
+			require.NoError(t, check.Emit(func(event string, data []byte) error {
+				return helper.ClaudeChunkData(c, dto.ClaudeResponse{Type: event}, string(data))
+			}))
+			assert.Contains(t, w.Body.String(), `"id":"toolu_real"`)
+			_, after, ok := strings.Cut(w.Body.String(), "event: message_delta\ndata: ")
+			require.True(t, ok)
+			delta, _, _ := strings.Cut(after, "\n")
+			assert.Equal(t, results, ojson.Get(delta, "delta.safeguard_results").Raw)
+		} else {
+			assert.JSONEq(t, reply, w.Body.String())
+		}
+		require.NoError(t, check.Finish(&dto.Usage{}))
+	}
+}
+
+func TestBedrockSafeguardsNativeStream(t *testing.T) {
+	for _, reason := range []string{"refusal", "tool_use"} {
+		t.Run(reason, func(t *testing.T) {
+			const model = "claude-opus-4-8"
+			c, w, check, _ := localMessages(t, fmt.Sprintf(safeguardsRequest, model, true), safeguardsBeta)
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: model}}
+			stream := claude.NewStream(c, info)
+			require.Nil(t, stream.HandleData(c, info, fineToolStart))
+			require.Nil(t, stream.HandleData(c, info, `{"type":"ping"}`))
+			delta := `{"stop_reason":"refusal","stop_sequence":null}`
+			if reason == "tool_use" {
+				require.Nil(t, stream.HandleData(c, info, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_real","name":"weather","input":{}}}`))
+				require.Nil(t, stream.HandleData(c, info, `{"type":"content_block_stop","index":0}`))
+				delta = `{"stop_reason":"tool_use","safeguard_results":[{"type":"dangerous_tool_use","status":{"tool_uses":{"toolu_real":{"type":"evaluated","outcome":"not_flagged"}}}}]}`
+			}
+			require.Nil(t, stream.HandleData(c, info, `{"type":"message_delta","delta":`+delta+`,"usage":{"output_tokens":52}}`))
+			require.Nil(t, stream.HandleData(c, info, `{"type":"message_stop"}`))
+			require.NoError(t, check.Finish(stream.Usage))
+			assert.Contains(t, w.Body.String(), delta)
+			if reason == "refusal" {
+				assert.NotContains(t, w.Body.String(), "safeguard_results")
+				assert.NotContains(t, w.Body.String(), "tool_use")
+			} else {
+				assert.Contains(t, w.Body.String(), `"id":"toolu_real"`)
+			}
 		})
 	}
 }
@@ -629,15 +748,15 @@ func TestLocalBedrockTools(t *testing.T) {
 	wire := ojson.Parse(w.Body.String())
 	assert.Equal(t, "pause_turn", wire.Get("stop_reason").Str)
 	assert.Equal(t, "find_city", wire.Get("content.1.content.tool_references.0.tool_name").Str)
-	c, w, check, req = localMessages(t, fmt.Sprintf(`{"model":"claude-sonnet-4-6","max_tokens":2048,"messages":[{"role":"user","content":"find cities"},{"role":"assistant","content":%s},{"role":"user","content":"continue"}],%s,"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]}`, wire.Get("content").Raw, tools), beta)
+	c, w, check, req = localMessages(t, fmt.Sprintf(`{"model":"claude-sonnet-4-6","max_tokens":2048,"messages":[{"role":"user","content":"find cities"},{"role":"assistant","content":%s},{"role":"user","content":"continue"}],%s}`, wire.Get("content").Raw, tools), beta)
 	require.NoError(t, check.Prepare(req, 30, requestplugin.PDFTextPages))
 	assert.Contains(t, req.GetStringSystem(), "find_city")
 	nonce = regexp.MustCompile(`"call":"([^"]+)"`).FindStringSubmatch(req.GetStringSystem())
 	require.Len(t, nonce, 2)
 	replyText(t, c, req.Model, fmt.Sprintf(`{"call":%q,"name":"find_city","input":{}}`, nonce[1]))
 	require.NoError(t, check.Finish(&dto.Usage{}))
-	assert.Equal(t, "refusal", ojson.Parse(w.Body.String()).Get("stop_reason").Str)
-	assert.NotContains(t, w.Body.String(), "find_city")
+	assert.Equal(t, "tool_use", ojson.Parse(w.Body.String()).Get("stop_reason").Str)
+	assert.Equal(t, "find_city", ojson.Parse(w.Body.String()).Get("content.0.name").Str)
 }
 
 func TestLocalBedrockNamedSearch(t *testing.T) {

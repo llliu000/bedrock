@@ -107,7 +107,11 @@ func CommonClaudeHeadersOperation(c *gin.Context, req *http.Header, info *relayc
 	// common headers operation
 	// A client may send several anthropic-beta lines; the API reads one
 	// comma-separated list, so forward all of them.
-	anthropicBeta := strings.Join(c.Request.Header.Values("anthropic-beta"), ",")
+	betas := c.Request.Header.Values("anthropic-beta")
+	if check := bedrock.Current(c); check != nil {
+		betas = check.NativeBetas(betas)
+	}
+	anthropicBeta := strings.Join(betas, ",")
 	if anthropicBeta != "" {
 		req.Set("anthropic-beta", anthropicBeta)
 	}

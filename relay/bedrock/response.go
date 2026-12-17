@@ -154,13 +154,13 @@ func (r *Response) block(block ojson.Result) (*streamBlock, error) {
 			return nil, errors.New("invalid response tool use")
 		}
 		if b.kind == "server_tool_use" && name == "bash_code_execution" {
-			if r.rules == nil || !r.rules.codeExecution || r.local == nil || r.local.guarded || !r.local.available("code_execution") || r.executionID != "" {
+			if r.rules == nil || !r.rules.codeExecution || r.local == nil || !r.local.available("code_execution") || r.executionID != "" {
 				return nil, errors.New("unexpected local execution")
 			}
 			r.executionID = block.Get("id").Str
 			break
 		}
-		if l := r.local; l != nil && (l.nonce == "" || !l.available(name) || l.guarded && name != l.search) {
+		if l := r.local; l != nil && (l.nonce == "" || !l.available(name)) {
 			return nil, errors.New("unavailable tool requested by upstream")
 		}
 		if r.rules != nil {

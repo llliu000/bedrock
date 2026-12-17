@@ -107,7 +107,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	c.Header("X-New-API-Bedrock-Compatibility", "local")
 	c.Writer.Header().Add("Access-Control-Expose-Headers", "X-New-API-Bedrock-Compatibility, X-New-API-Bedrock-Mode, X-New-API-Upstream-Format, X-New-API-Upstream-Headers-Ms, X-New-API-First-Event-Ms, X-New-API-Received-Input-Tokens, X-New-API-Input-Token-Estimate, X-New-API-Prompt-Cache, X-New-API-Local-Cache-Read-Tokens, X-New-API-Local-Cache-Write-Tokens")
 	nativeMessages := info.ChannelType == constant.ChannelTypeAnthropic ||
-		(info.ChannelType == constant.ChannelTypeAws && (check.FineToolStreaming() || check.ThinkingOff()))
+		(info.ChannelType == constant.ChannelTypeAws && (check.FineToolStreaming() || check.ThinkingOff() || check.SafeguardsRequested()))
 	if nativeMessages && check.CanRelayMessages(request) {
 		if err := check.CachePrefixes(); err != nil {
 			return newConvertRequestFailedError(c, info, err)
@@ -221,7 +221,10 @@ func sendClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor chan
 			return newAPIError
 		}
 
-		logger.LogDebug(c, "requestBody: %s", jsonData)
+		// Classifier context can contain local paths, rules and user names.
+		if len(request.Safeguards) == 0 {
+			logger.LogDebug(c, "requestBody: %s", jsonData)
+		}
 		body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
