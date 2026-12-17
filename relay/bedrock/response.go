@@ -29,6 +29,7 @@ type Response struct {
 	structuredText          strings.Builder
 	compactionSeen          bool
 	toolCalled              bool
+	retryStandardTools      bool
 	pendingStart            string
 	executionID             string
 	signatures              map[string]bool
@@ -47,8 +48,9 @@ type streamBlock struct {
 const responseKey = "bedrock.messages.response"
 
 var (
-	errMissingTool  = errors.New("upstream did not supply a required tool call")
-	errEmptyMessage = errors.New("empty stream ended without message_delta")
+	errMissingTool      = errors.New("upstream did not supply a required tool call")
+	errEmptyMessage     = errors.New("empty stream ended without message_delta")
+	errEmptyGuardedTurn = errors.New("upstream returned an empty turn without a tool call or safeguard results")
 )
 
 func Begin(c *gin.Context, model string, stream bool) *Response {
@@ -63,10 +65,16 @@ func Begin(c *gin.Context, model string, stream bool) *Response {
 }
 
 // Keep the prepared local tool permissions and the request's cache scope.
-func (r *Response) BeginToolFallback(c *gin.Context) {
+// Only the native attempt can fall back to ordinary streaming tools.
+func (r *Response) BeginToolFallback(c *gin.Context, req *dto.ClaudeRequest) *dto.ClaudeRequest {
 	next := Begin(c, r.model, r.stream)
 	next.local, next.cache = r.local, r.cache
 	next.scope, next.start = r.scope, r.start
+	if r.retryStandardTools && !r.SafeguardsRequested() {
+		next.collect = r.collect
+		return next.ClientTools(req)
+	}
+	return nil
 }
 
 func Current(c *gin.Context) *Response {
@@ -124,7 +132,7 @@ func (r *Response) message(obj ojson.Result) error {
 		return err
 	}
 	if !r.stream {
-		return r.stop(obj.Get("stop_reason").Str)
+		return r.stop(obj)
 	}
 	return nil
 }
@@ -179,7 +187,7 @@ func (r *Response) block(block ojson.Result) (*streamBlock, error) {
 			if b.kind == "server_tool_use" && (!r.rules.toolSearch || !strings.HasPrefix(name, "tool_search_tool_")) {
 				return nil, errors.New("unexpected server tool")
 			}
-			if b.kind == "tool_use" && r.rules.fineToolStreaming && r.rules.requiredTool != "" {
+			if b.kind == "tool_use" && (r.rules.fineToolStreaming || r.rules.guarded) && r.rules.requiredTool != "" {
 				required := r.rules.requiredTool
 				if _, ok := r.rules.tools[name]; !ok || (required != "*" && name != required) {
 					return nil, errors.New("upstream tool call does not match tool_choice")
@@ -226,7 +234,8 @@ func validateValue(schema *jsonschema.Schema, raw string) error {
 	return nil
 }
 
-func (r *Response) stop(reason string) error {
+func (r *Response) stop(final ojson.Result) error {
+	reason := final.Get("stop_reason").Str
 	if r.executionID != "" {
 		return errors.New("missing local execution result")
 	}
@@ -236,7 +245,18 @@ func (r *Response) stop(reason string) error {
 	if r.rules == nil {
 		return nil
 	}
-	if r.rules.fineToolStreaming && r.rules.requiredTool != "" && (reason == "end_turn" || reason == "tool_use") {
+	if r.rules.guardedToolTurn && reason == "end_turn" && r.next == 0 {
+		// An explicit review or stop detail is authoritative, even without
+		// a tool block. Never resubmit a decision for another evaluation.
+		results := final.Get("safeguard_results")
+		if final.Get("stop_details").Type != ojson.Null || results.Exists() && (!results.IsArray() || len(results.Array()) > 0) {
+			return nil
+		}
+		if r.rules.requiredTool == "" && r.stream && r.Buffered == nil && results.IsArray() {
+			return errEmptyGuardedTurn
+		}
+	}
+	if (r.rules.fineToolStreaming || r.rules.guarded) && r.rules.requiredTool != "" && (reason == "end_turn" || reason == "tool_use") {
 		if !r.toolCalled {
 			if reason == "end_turn" && r.next == 0 {
 				return errMissingTool
@@ -301,7 +321,7 @@ func (r *Response) event(event string, obj ojson.Result) error {
 		if err := r.usage(obj.Get("usage"), false); err != nil {
 			return err
 		}
-		if err := r.stop(obj.Get("delta.stop_reason").Str); err != nil {
+		if err := r.stop(obj.Get("delta")); err != nil {
 			return err
 		}
 		r.stopping = true

@@ -65,9 +65,9 @@ func (r *Response) StreamEvent(event string, data []byte) ([]byte, error) {
 		return nil, err
 	}
 	wire := r.ClientUsage(event, data)
-	// A forced call can end with just a start and heartbeats. Wait for
+	// A tool request can end with just a start and heartbeats. Wait for
 	// content before committing its ID and usage to the client.
-	if r.CanRecoverTool() {
+	if r.ShouldHoldToolStart() {
 		switch event {
 		case "message_start":
 			r.pendingStart = string(wire)

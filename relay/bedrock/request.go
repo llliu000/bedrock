@@ -53,6 +53,7 @@ type requestRules struct {
 	codeExecution      bool
 	fineToolStreaming  bool
 	guarded            bool
+	guardedToolTurn    bool
 	requiredTool       string
 	fixedEffort        reasoning.Effort
 	model              string
@@ -157,6 +158,10 @@ func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest, readPDF func([]byte
 	if err := rules.content(body); err != nil {
 		return err
 	}
+	// An empty turn after tool results can be intentional. For automatic
+	// selection, only recover an empty initial stream with tools available.
+	rules.guardedToolTurn = rules.guarded && (rules.requiredTool != "" ||
+		body.Get("stream").Bool() && len(req.Messages) == 1 && len(rules.tools) > 0 && body.Get("tool_choice.type").Str != "none")
 	c.Set("bedrock.validated", &rules)
 	return nil
 }

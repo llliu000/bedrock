@@ -240,7 +240,36 @@ func (r *Response) CanRecoverTool() bool {
 		!r.SafeguardsRequested() && !r.rules.toolSearch && !r.rules.codeExecution
 }
 
-// A provider error with similar wording must never trigger another inference.
+func (r *Response) ShouldHoldToolStart() bool {
+	return r.CanRecoverTool() || r.rules != nil && r.rules.guardedToolTurn
+}
+
+func (r *Response) EmptyGuardedTurn() bool {
+	return r.SafeguardsRequested() && r.next == 0 && (r.err == errMissingTool || r.err == errEmptyGuardedTurn)
+}
+
+// Only a nested gateway's explicit missing-call event is recoverable. The
+// initial message must still be held and no local block may have started.
+func (r *Response) ObserveToolStreamError(message string) bool {
+	if !r.FineToolStreaming() || !r.CanRecoverTool() || r.pendingStart == "" || r.err != nil || r.next != 0 || r.stopping ||
+		r.collect != nil && (r.collect.source.next != 0 || r.collect.source.stopping) {
+		return false
+	}
+	reason, suffix, hasID := strings.Cut(message, " (request id: ")
+	if reason != errMissingTool.Error() {
+		return false
+	}
+	if hasID {
+		id, ok := strings.CutSuffix(suffix, ")")
+		if !ok || id == "" || strings.ContainsAny(id, "() \t\r\n") {
+			return false
+		}
+	}
+	r.err = errMissingTool
+	r.retryStandardTools = r.local == nil
+	return true
+}
+
 func (r *Response) MissingRequiredTool() bool {
 	return r.CanRecoverTool() && r.next == 0 && (r.err == errMissingTool || r.err == errEmptyMessage)
 }

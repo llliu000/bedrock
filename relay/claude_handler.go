@@ -103,6 +103,10 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	}
 	check := bedrock.Begin(c, info.UpstreamModelName, info.IsStream)
 	defer bedrock.End(c)
+	if info.IsStream && check.ShouldHoldToolStart() && !info.DisablePing {
+		info.DisablePing = true
+		defer func() { info.DisablePing = false }()
+	}
 	check.Observe(info.UserId, info.ChannelId, info.StartTime)
 	c.Header("X-New-API-Bedrock-Compatibility", "local")
 	c.Writer.Header().Add("Access-Control-Expose-Headers", "X-New-API-Bedrock-Compatibility, X-New-API-Bedrock-Mode, X-New-API-Upstream-Format, X-New-API-Upstream-Headers-Ms, X-New-API-First-Event-Ms, X-New-API-Received-Input-Tokens, X-New-API-Input-Token-Estimate, X-New-API-Prompt-Cache, X-New-API-Local-Cache-Read-Tokens, X-New-API-Local-Cache-Write-Tokens")
@@ -114,7 +118,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			return newConvertRequestFailedError(c, info, err)
 		}
 		check.InputHeaders(c.Writer.Header())
-		// Preserve the original for a single local fallback. Adaptors can
+		// Preserve the original for a possible retry. Adaptors can
 		// mutate both the DTO and the upstream streaming preference.
 		native, err := common.DeepCopy(request)
 		if err != nil {
@@ -126,6 +130,10 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		c.Header("X-New-API-Bedrock-Mode", "native")
 		if fallback, apiErr := tryClaudeMessages(c, info, adaptor, native, true); !fallback {
 			return apiErr
+		}
+		if check.EmptyGuardedTurn() {
+			// Keep the original tools, beta headers and classifier context.
+			return retryClaudeToolRequest(c, info, adaptor, request, check)
 		}
 	}
 	c.Header("X-New-API-Bedrock-Mode", "local")
@@ -156,29 +164,34 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		}
 	}
 	if check.MissingRequiredTool() {
-		// One final inference using the prepared, nonce-bound tool protocol.
-		// Validate the complete reply before emitting any client tool arguments.
-		check.BeginToolFallback(c)
-		request.Stream = new(false)
-		info.IsStream = false
-		info.StreamStatus = nil
-		info.ClaudeConvertInfo = &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone}
+		return retryClaudeToolRequest(c, info, adaptor, request, check)
 	}
 	return sendClaudeRequest(c, info, adaptor, request, true, false)
 }
 
+// Retry once before any output. Guarded requests stay on the native
+// endpoint and the complete review is emitted in the client's format.
+func retryClaudeToolRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, request *dto.ClaudeRequest, check *bedrock.Response) *types.NewAPIError {
+	info.StreamStatus = nil
+	info.ClaudeConvertInfo = &relaycommon.ClaudeConvertInfo{LastMessagesType: relaycommon.LastMessageTypeNone}
+	if typed := check.BeginToolFallback(c, request); typed != nil {
+		return sendClaudeRequest(c, info, adaptor, typed, true, false)
+	}
+	stream := info.IsStream
+	defer func() { info.IsStream = stream }()
+	info.IsStream = false
+	request.Stream = new(false)
+	return sendClaudeRequest(c, info, adaptor, request, true, check.SafeguardsRequested())
+}
+
 func tryClaudeMessages(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, request *dto.ClaudeRequest, native bool) (fallback bool, apiErr *types.NewAPIError) {
 	check := bedrock.Current(c)
-	if info.IsStream && check.CanRecoverTool() && !info.DisablePing {
-		info.DisablePing = true
-		defer func() { info.DisablePing = false }()
-	}
 	stream, model := info.IsStream, info.UpstreamModelName
 	apiErr = sendClaudeRequest(c, info, adaptor, request, true, native)
 	if apiErr == nil || c.Writer.Written() || c.Request.Context().Err() != nil {
 		return false, apiErr
 	}
-	if check.MissingRequiredTool() || apiErr.StatusCode == http.StatusBadRequest && check.ExtensionRejected(apiErr.Error()) {
+	if check.EmptyGuardedTurn() || check.MissingRequiredTool() || apiErr.StatusCode == http.StatusBadRequest && check.ExtensionRejected(apiErr.Error()) {
 		info.IsStream, info.UpstreamModelName = stream, model
 		return true, nil
 	}

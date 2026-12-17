@@ -298,6 +298,8 @@ func (r *Response) Emit(write func(string, []byte) error) error {
 	}
 	blocks := asBlocks(msg["content"])
 	stop, seq, usage := msg["stop_reason"], msg["stop_sequence"], msg["usage"]
+	_, hasReview := msg["safeguard_results"]
+	delete(msg, "safeguard_results")
 	msg["content"], msg["stop_reason"], msg["stop_sequence"] = []any{}, nil, nil
 	msg["usage"] = object{"input_tokens": 0, "output_tokens": 0}
 	if fields, ok := usage.(object); ok {
@@ -385,7 +387,7 @@ func (r *Response) Emit(write func(string, []byte) error) error {
 		}
 	}
 	// Keep the provider's review opaque, including any numeric identifiers.
-	if _, ok := msg["safeguard_results"]; ok {
+	if hasReview {
 		delta["safeguard_results"] = common.RawMessage(ojson.GetBytesNoCopy(r.Buffered, "safeguard_results").Raw)
 	}
 	if err := send("message_delta", object{"delta": delta, "usage": usage}); err != nil {
