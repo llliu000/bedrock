@@ -7835,6 +7835,20 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Upstream pool": "Восходящий пул",
+    "Maps canonical Claude model names to the upstream names of the selected pool. Leave unset to keep the channel model names unchanged.": "Сопоставляет канонические имена моделей Claude с именами выбранного восходящего пула. Оставьте пустым, чтобы сохранить имена моделей канала.",
+    "Bedrock channel capabilities": "Возможности канала Bedrock",
+    "Native PDF": "Нативный PDF",
+    "Native tools": "Нативные инструменты",
+    "Fine-grained tool streaming": "Потоковая передача инструментов с детализацией",
+    "Computer use": "Управление компьютером",
+    "Safeguards": "Защитные механизмы",
+    "Thinking": "Размышление",
+    "5xx fallback": "Резерв при 5xx",
+    "Checked enables the capability, unchecked disables it, and a mixed checkbox inherits the selected pool model matrix. Explicit values are stored as a JSON object; other capability keys are preserved.": "Отмеченный флажок включает возможность, снятый отключает её, а промежуточное состояние наследует матрицу возможностей выбранных моделей пула. Явные значения хранятся в виде JSON-объекта; остальные ключи возможностей сохраняются.",
+    "Allow cross-fingerprint model mapping": "Разрешить сопоставление моделей между отпечатками",
+    "Allow model_mapping to target a different model fingerprint or a custom upstream model name. Off rejects mappings that change the model.": "Разрешает model_mapping указывать на другой отпечаток модели или пользовательское имя восходящей модели. При выключении сопоставления, меняющие модель, отклоняются.",
+    "Reset to pool defaults": "Сбросить к значениям пула по умолчанию"
   }
 }

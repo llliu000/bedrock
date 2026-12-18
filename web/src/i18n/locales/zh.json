@@ -7835,6 +7835,20 @@
     "Zhipu": "智谱",
     "Zhipu GLM": "智谱GLM",
     "Zhipu V4": "智谱 V4",
-    "Zoom": "缩放"
+    "Zoom": "缩放",
+    "Upstream pool": "上游池",
+    "Maps canonical Claude model names to the upstream names of the selected pool. Leave unset to keep the channel model names unchanged.": "将规范 Claude 模型名映射到所选上游池的模型名。留空则保持渠道配置的模型名不变。",
+    "Bedrock channel capabilities": "Bedrock 渠道能力",
+    "Native PDF": "原生 PDF",
+    "Native tools": "原生工具",
+    "Fine-grained tool streaming": "细粒度工具流式传输",
+    "Computer use": "计算机使用",
+    "Safeguards": "安全保障",
+    "Thinking": "思考",
+    "5xx fallback": "5xx 回退",
+    "Checked enables the capability, unchecked disables it, and a mixed checkbox inherits the selected pool model matrix. Explicit values are stored as a JSON object; other capability keys are preserved.": "勾选启用该能力，未勾选禁用该能力，混合状态继承所选上游池的模型能力矩阵。显式值保存为 JSON 对象；其他能力键会保留。",
+    "Allow cross-fingerprint model mapping": "允许跨指纹模型映射",
+    "Allow model_mapping to target a different model fingerprint or a custom upstream model name. Off rejects mappings that change the model.": "允许 model_mapping 指向不同模型指纹或自定义上游模型名。关闭时会拒绝改变模型的映射。",
+    "Reset to pool defaults": "重置为上游池默认值"
   }
 }

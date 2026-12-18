@@ -253,3 +253,41 @@ func TestTaskPluginChannelResponsesWebSocket(t *testing.T) {
 	ok, _ = ChannelSatisfiesFilters(channel("ws-missing", true), "m1", filters)
 	assert.False(t, ok)
 }
+
+func TestCapabilityFilterUsesPoolMatrixAndExplicitCapabilities(t *testing.T) {
+	ccmaxSetting := `{"bedrock_claude_validation":true,"pool":"ccmax"}`
+	kiroSetting := `{"bedrock_claude_validation":true,"pool":"kiro"}`
+	legacySetting := `{}`
+	legacyValidatedSetting := `{"bedrock_claude_validation":true}`
+	overrideSetting := `{"bedrock_claude_validation":true,"pool":"kiro","capabilities":{"prompt_cache":true}}`
+	denySetting := `{"bedrock_claude_validation":true,"pool":"kiro","capabilities":{"prompt_cache":false}}`
+	ccmax := &Channel{Id: 900101, Type: constant.ChannelTypeAnthropic, Status: common.ChannelStatusEnabled, Setting: &ccmaxSetting}
+	kiro := &Channel{Id: 900102, Type: constant.ChannelTypeAnthropic, Status: common.ChannelStatusEnabled, Setting: &kiroSetting}
+	legacy := &Channel{Id: 900103, Type: constant.ChannelTypeAnthropic, Status: common.ChannelStatusEnabled, Setting: &legacySetting}
+	override := &Channel{Id: 900104, Type: constant.ChannelTypeAnthropic, Status: common.ChannelStatusEnabled, Setting: &overrideSetting}
+	deny := &Channel{Id: 900106, Type: constant.ChannelTypeAnthropic, Status: common.ChannelStatusEnabled, Setting: &denySetting}
+	legacyValidated := &Channel{Id: 900105, Type: constant.ChannelTypeAnthropic, Status: common.ChannelStatusEnabled, Setting: &legacyValidatedSetting}
+	const model = "claude-sonnet-4-5-20250929"
+	filters := []dto.ChannelFilter{{Kind: dto.FilterCapabilities, RequiredCapabilities: []string{"prompt_cache"}}}
+
+	ok, _ := ChannelSatisfiesFilters(ccmax, model, filters)
+	assert.True(t, ok, "ccmax declares prompt caching in the pool matrix")
+	ok, _ = ChannelSatisfiesFilters(kiro, model, filters)
+	assert.True(t, ok, "kiro declares prompt caching in the pool matrix")
+	ok, kind := ChannelSatisfiesFilters(deny, model, filters)
+	assert.False(t, ok)
+	assert.Equal(t, dto.FilterCapabilities, kind)
+	ok, _ = ChannelSatisfiesFilters(override, model, filters)
+	assert.True(t, ok, "an explicit channel capability overrides the pool matrix")
+	ok, _ = ChannelSatisfiesFilters(legacy, model, filters)
+	assert.True(t, ok, "channels outside the Bedrock validation layer keep legacy routing")
+	ok, _ = ChannelSatisfiesFilters(legacyValidated, model, filters)
+	assert.True(t, ok, "a validated channel without pool or capabilities keeps legacy routing")
+
+	// A 1M-context requirement resolves "per-model" through the fingerprint.
+	contextFilters := []dto.ChannelFilter{{Kind: dto.FilterCapabilities, RequiredCapabilities: []string{"context_1m"}}}
+	ok, _ = ChannelSatisfiesFilters(ccmax, "claude-opus-4-8", contextFilters)
+	assert.True(t, ok)
+	ok, _ = ChannelSatisfiesFilters(kiro, "claude-opus-4-8", contextFilters)
+	assert.False(t, ok)
+}

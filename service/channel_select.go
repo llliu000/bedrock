@@ -335,8 +335,14 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			affinityUsable := false
 			preferred, err := model.CacheGetChannel(preferredChannelID)
 			affinitySatisfied := false
+			capabilityBlocked := false
 			if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled {
-				affinitySatisfied, _ = model.ChannelSatisfiesFilters(preferred, modelName, constraints.Filters)
+				var filterKind dto.ChannelFilterKind
+				affinitySatisfied, filterKind = model.ChannelSatisfiesFilters(preferred, modelName, constraints.Filters)
+				// A session-sticky channel that no longer satisfies the
+				// request's capability requirement must not pin the session:
+				// select another capable channel instead of failing it.
+				capabilityBlocked = !affinitySatisfied && filterKind == dto.FilterCapabilities
 			}
 			if affinitySatisfied {
 				if usingGroup == "auto" {
@@ -361,7 +367,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			if !affinityUsable && !ShouldKeepChannelAffinityOnChannelDisabled() {
 				ClearCurrentChannelAffinityCache(c)
 			}
-			if !affinityUsable && RequestPolicy(c).SessionMode == "strict" {
+			if !affinityUsable && !capabilityBlocked && RequestPolicy(c).SessionMode == "strict" {
 				return nil, "", &ChannelSelectError{StatusCode: http.StatusServiceUnavailable, Message: "strict_session_binding_unavailable"}
 			}
 		}
@@ -379,6 +385,14 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			configured, err = model.IsModelConfiguredForGroups(groups, modelName)
 		}
 		if err != nil {
+			var filterErr *model.ChannelFilterError
+			if errors.As(err, &filterErr) && filterErr.Kind == dto.FilterCapabilities {
+				return nil, selectGroup, &ChannelSelectError{
+					StatusCode: http.StatusBadRequest, Code: types.ErrorCodeModelNotFound,
+					Message:    "no channel supports the required capabilities",
+					FilterKind: filterErr.Kind,
+				}
+			}
 			showGroup := usingGroup
 			if usingGroup == "auto" {
 				showGroup = fmt.Sprintf("auto(%s)", selectGroup)

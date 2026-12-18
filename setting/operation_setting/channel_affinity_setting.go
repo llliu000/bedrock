@@ -140,8 +140,17 @@ var channelAffinitySetting = ChannelAffinitySetting{
 			Name:       "claude cli trace",
 			ModelRegex: []string{"^claude-.*$"},
 			PathRegex:  []string{"/v1/messages"},
+			// metadata.user_id is dynamic per request and must never drive
+			// channel affinity (it would scatter prefix cache hits). Only an
+			// explicit session header is used; without one, selection falls
+			// back to priority/weight rather than the user identifier.
 			KeySources: []ChannelAffinityKeySource{
-				{Type: "gjson", Path: "metadata.user_id"},
+				{Type: "request_header", Key: "X-Claude-Code-Session-Id"},
+				{Type: "request_header", Key: "X-Session-Id"},
+				// Clients without a session header still keep affinity: the
+				// stable request prefix (model + system + tools + first message)
+				// is hashed instead of metadata.user_id.
+				{Type: "request_prefix"},
 			},
 			ValueRegex:            "",
 			TTLSeconds:            0,

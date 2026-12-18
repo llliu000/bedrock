@@ -31,12 +31,38 @@ import (
 
 func messages(t *testing.T, body string, enabled bool) (*gin.Context, *httptest.ResponseRecorder) {
 	t.Helper()
+	c, w := messagesWithCapabilities(t, body, enabled, allChannelCapabilities())
+	return c, w
+}
+
+// allChannelCapabilities is the legacy fixture set: tests that exercise the
+// native Bedrock paths opt into every capability explicitly. Production
+// channels default to none; the gating tests below use empty capabilities.
+func allChannelCapabilities() map[string]bool {
+	return map[string]bool{
+		bedrock.CapabilityNativePDF:                true,
+		bedrock.CapabilityNativeTools:              true,
+		bedrock.CapabilityFineGrainedToolStreaming: true,
+		bedrock.CapabilityComputerUse:              true,
+		bedrock.CapabilitySafeguards:               true,
+		bedrock.CapabilityPromptCache:              true,
+		bedrock.CapabilityThinking:                 true,
+		bedrock.CapabilityServerFallback:           true,
+	}
+}
+
+func messagesWithCapabilities(t *testing.T, body string, enabled bool, capabilities map[string]bool) (*gin.Context, *httptest.ResponseRecorder) {
+	t.Helper()
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json; charset=utf-8")
 	c.Request.Header.Set("anthropic-version", "2023-06-01")
-	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{BedrockClaudeValidation: enabled, PassThroughBodyEnabled: true})
+	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{
+		BedrockClaudeValidation: enabled,
+		PassThroughBodyEnabled:  true,
+		Capabilities:            capabilities,
+	})
 	t.Cleanup(func() { common.CleanupBodyStorage(c) })
 	return c, w
 }
@@ -369,8 +395,9 @@ func TestBedrockSafeguardsForwarding(t *testing.T) {
 				assert.Equal(t, "prompt-caching-2024-07-31,"+safeguardsBeta, req.Header.Get("anthropic-beta"))
 				var sent common.RawMessage
 				assert.NoError(t, common.DecodeJson(req.Body, &sent))
+				wire := ojson.ParseBytes(sent)
 				for _, key := range []string{"model", "messages", "tools", "tool_choice", "safeguards", "stream"} {
-					assert.JSONEq(t, ojson.Get(body, key).Raw, ojson.ParseBytes(sent).Get(key).Raw, key)
+					assert.JSONEq(t, ojson.Get(body, key).Raw, wire.Get(key).Raw, key)
 				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadRequest)
@@ -538,7 +565,7 @@ func TestBedrockSafeguardsNativeStream(t *testing.T) {
 			if reason == "tool_use" {
 				require.Nil(t, stream.HandleData(c, info, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_real","name":"weather","input":{}}}`))
 				require.Nil(t, stream.HandleData(c, info, `{"type":"content_block_stop","index":0}`))
-				delta = `{"stop_reason":"tool_use","safeguard_results":[{"type":"dangerous_tool_use","status":{"tool_uses":{"toolu_real":{"type":"evaluated","outcome":"not_flagged"}}}}]}`
+				delta = `{"stop_reason":"tool_use","safeguard_results":[{"type":"dangerous_tool_use","status":{"type":"completed","tool_uses":{"toolu_real":{"type":"evaluated","outcome":"not_flagged"}}}}]}`
 			}
 			require.Nil(t, stream.HandleData(c, info, `{"type":"message_delta","delta":`+delta+`,"usage":{"output_tokens":52}}`))
 			require.Nil(t, stream.HandleData(c, info, `{"type":"message_stop"}`))
@@ -605,9 +632,10 @@ func TestBedrockClaudeNativeAndFallback(t *testing.T) {
 			require.NotNil(t, apiErr)
 			assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 			assert.Equal(t, tc.attempts, int(attempts.Load()))
-			assert.Equal(t, "json", w.Header().Get("X-New-API-Upstream-Format"))
-			assert.Contains(t, w.Header().Get("Access-Control-Expose-Headers"), "X-New-API-First-Event-Ms")
-			assert.Equal(t, "below-minimum", w.Header().Get("X-New-API-Prompt-Cache"))
+			assert.Empty(t, w.Header().Get("X-New-API-Upstream-Format"))
+			assert.NotContains(t, w.Header().Get("Access-Control-Expose-Headers"), "X-New-API-")
+			assert.Empty(t, w.Header().Get("X-New-API-Prompt-Cache"))
+			assert.Equal(t, bedrock.ErrorTypeValidation, w.Header().Get("x-amzn-ErrorType"))
 			assert.Empty(t, w.Body.String())
 			assert.True(t, info.IsStream)
 			assert.Equal(t, beta, c.Request.Header.Get("anthropic-beta"))
@@ -767,8 +795,8 @@ func TestBedrockNativeFirstEvent(t *testing.T) {
 	assert.Contains(t, w.Body.String(), `"cache_read_input_tokens":2048`)
 	assert.Contains(t, w.Body.String(), `"cache_creation_input_tokens":1024`)
 	assert.Contains(t, w.Body.String(), `"input_tokens":7`)
-	assert.Equal(t, "7", w.Header().Get("X-New-API-Received-Input-Tokens"))
-	assert.NotEmpty(t, w.Header().Get("X-New-API-First-Event-Ms"))
+	assert.Empty(t, w.Header().Get("X-New-API-Received-Input-Tokens"))
+	assert.Empty(t, w.Header().Get("X-New-API-First-Event-Ms"))
 	assert.Contains(t, w.Header().Get("Cache-Control"), "no-transform")
 	assert.NotContains(t, w.Body.String(), "local_prefix_estimate")
 	assert.NotContains(t, w.Body.String(), "text_delta")
@@ -816,7 +844,7 @@ func TestBedrockThinkingModes(t *testing.T) {
 				assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 				assert.True(t, types.IsSkipRetryError(apiErr))
 				wire := apiErr.ToClaudeError()
-				assert.Equal(t, "invalid_request_error", wire.Type)
+				assert.Equal(t, bedrock.ErrorTypeValidation, wire.Type)
 				assert.Contains(t, wire.Message, "thinking.type."+mode)
 			})
 		}
@@ -1188,7 +1216,8 @@ func TestLocalBedrockPrefixCache(t *testing.T) {
 		{42, "claude-sonnet-4-6", "short", "below-minimum"},
 		{42, "claude-sonnet-4-6", long, "write"},
 		{42, "claude-sonnet-4-6", long, "hit"},
-		{43, "claude-sonnet-4-6", long, "write"},
+		{42, "claude-sonnet-4-6", long, "hit"},
+		{43, "claude-sonnet-4-6", long, "hit"}, // prefix cache is shared across users
 		{42, "claude-opus-4-6", long, "write"},
 		{42, "claude-opus-4-6", long, "hit"},
 		{42, "claude-haiku-5-5", long, "write"},
@@ -1201,13 +1230,11 @@ func TestLocalBedrockPrefixCache(t *testing.T) {
 		require.NoError(t, check.Finish(&dto.Usage{}))
 		assert.Equal(t, tc.status, check.Diagnostics()["local_cache_status"])
 		wire := ojson.Parse(w.Body.String()).Get("usage")
-		assert.Equal(t, int64(30), wire.Get("input_tokens").Int()+wire.Get("cache_read_input_tokens").Int()+wire.Get("cache_creation_input_tokens").Int())
-		if tc.status == "hit" {
-			assert.Equal(t, int64(30), wire.Get("cache_read_input_tokens").Int())
-		}
-		if tc.status == "write" {
-			assert.Equal(t, int64(30), wire.Get("cache_creation_input_tokens").Int())
-		}
+		// Local estimates are diagnostics only: the client sees the upstream
+		// usage and never fabricated cache tokens.
+		assert.Equal(t, int64(30), wire.Get("input_tokens").Int())
+		assert.Equal(t, int64(0), wire.Get("cache_read_input_tokens").Int())
+		assert.Equal(t, int64(0), wire.Get("cache_creation_input_tokens").Int())
 		assert.Equal(t, false, check.Diagnostics()["cache_hit"])
 	}
 	_, _, next, req := localMessages(t, fmt.Sprintf(`{"model":"claude-sonnet-4-6","max_tokens":2048,"messages":[{"role":"user","content":%q},{"role":"assistant","content":"result"},{"role":"user","content":"continue"}],"cache_control":{"type":"ephemeral"}}`, long), "")
@@ -1234,7 +1261,6 @@ func TestBedrockMessagesInputTokens(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c, w, check, req := localMessages(t, fmt.Sprintf(body, tc.model, tc.content, tc.extra), "")
 			require.NoError(t, check.CachePrefixes())
-			check.InputHeaders(w.Header())
 			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, req.Model)
 			info := relaycommon.GenRelayInfoClaude(c, req)
@@ -1245,14 +1271,14 @@ func TestBedrockMessagesInputTokens(t *testing.T) {
 			require.NoError(t, check.Finish(state.Usage))
 			assert.Equal(t, tc.input, state.Usage.PromptTokens)
 			assert.EqualValues(t, tc.input, check.Diagnostics()["input_tokens_with_cache"])
-			assert.Equal(t, fmt.Sprint(tc.input), w.Header().Get("X-New-API-Received-Input-Tokens"))
+			assert.Empty(t, w.Header().Get("X-New-API-Received-Input-Tokens"))
 			if tc.input == tc.want {
 				assert.JSONEq(t, string(raw), w.Body.String())
 				return
 			}
 			usage := ojson.Parse(w.Body.String()).Get("usage")
 			assert.EqualValues(t, tc.want, usage.Get("input_tokens").Int())
-			assert.Equal(t, fmt.Sprint(tc.want), w.Header().Get("X-New-API-Input-Token-Estimate"))
+			assert.Empty(t, w.Header().Get("X-New-API-Input-Token-Estimate"))
 			assert.Equal(t, "local_messages_estimate", usage.Get("input_tokens_source").Str)
 			assert.Equal(t, "10", usage.Get("output_tokens").Raw)
 			assert.Equal(t, "standard", usage.Get("service_tier").Str)
@@ -1322,7 +1348,7 @@ func TestBedrockUnrequestedCache(t *testing.T) {
 				return
 			}
 			assert.Empty(t, check.LocalCacheStatus())
-			assert.Equal(t, "upstream-only", w.Header().Get("X-New-API-Prompt-Cache"))
+			assert.Empty(t, w.Header().Get("X-New-API-Prompt-Cache"))
 			assert.Equal(t, "0", wire.Get("cache_read_input_tokens").Raw)
 			assert.Equal(t, "0", wire.Get("cache_creation_input_tokens").Raw)
 			assert.Equal(t, "0", wire.Get("cache_creation.ephemeral_5m_input_tokens").Raw)
@@ -1937,4 +1963,332 @@ func TestBedrockStrictToolStream(t *testing.T) {
 			require.NoError(t, err)
 		}
 	}
+}
+
+func TestBedrockKiroDottedModelResponse(t *testing.T) {
+	messagesRelayFixture(t)
+	const requested = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+	const canonical = "claude-sonnet-4-5-20250929"
+	for _, validated := range []bool{true, false} {
+		t.Run(fmt.Sprintf("validated=%t", validated), func(t *testing.T) {
+			var attempts atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				attempts.Add(1)
+				var sent map[string]any
+				require.NoError(t, common.DecodeJson(req.Body, &sent))
+				// Without a configured pool the upstream keeps the requested name.
+				assert.Equal(t, requested, fmt.Sprint(sent["model"]))
+				w.Header().Set("Content-Type", "application/json")
+				// Kiro answers with its dotted model name.
+				_, _ = fmt.Fprintf(w, `{"type":"message","role":"assistant","id":"msg_kiro","model":"claude-sonnet-4.5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}`)
+			}))
+			defer upstream.Close()
+			c, w := messagesWithCapabilities(t, fmt.Sprintf(`{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, requested), validated, allChannelCapabilities())
+			// Raw body passthrough would forward the client's model spelling
+			// unchanged; this test exercises the converted path.
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{
+				BedrockClaudeValidation: validated,
+				Capabilities:            allChannelCapabilities(),
+			})
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, requested)
+			req, err := helper.GetAndValidateClaudeRequest(c)
+			require.NoError(t, err)
+			apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, req))
+			require.Nil(t, apiErr)
+			require.EqualValues(t, 1, attempts.Load())
+			wire := ojson.Parse(w.Body.String())
+			assert.Equal(t, canonical, wire.Get("model").Str)
+			assert.Equal(t, "ok", wire.Get("content.0.text").Str)
+			assert.Empty(t, w.Header().Get("X-New-API-Bedrock-Mode"))
+			assert.NotContains(t, w.Header().Get("Access-Control-Expose-Headers"), "X-New-API-")
+		})
+	}
+}
+
+func TestBedrockPDFCapabilityGate(t *testing.T) {
+	messagesRelayFixture(t)
+	file := pdfWithText("Paris")
+	body := fmt.Sprintf(`{"model":"claude-opus-4-8","max_tokens":128,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":%q}},{"type":"text","text":"What city?"}]}]}`, file)
+	for _, tc := range []struct {
+		name       string
+		caps       map[string]bool
+		pool       string
+		wantNative bool
+	}{
+		{"default conservative extracts locally", nil, "", false},
+		{"native_pdf opt-in relays the document", map[string]bool{bedrock.CapabilityNativePDF: true}, "", true},
+		{"kiro pool extracts locally without native_pdf", nil, "kiro", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			var sawDocument, sawExtracted atomic.Bool
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				attempts.Add(1)
+				var sent map[string]any
+				require.NoError(t, common.DecodeJson(req.Body, &sent))
+				raw, err := common.Marshal(sent)
+				require.NoError(t, err)
+				sawDocument.Store(strings.Contains(string(raw), `"type":"document"`))
+				sawExtracted.Store(strings.Contains(string(raw), "Begin attached PDF 1"))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"type":"message","role":"assistant","id":"msg_pdf","model":"claude-opus-4-8","content":[{"type":"text","text":"Paris"}],"stop_reason":"end_turn","usage":{"input_tokens":20,"output_tokens":2}}`)
+			}))
+			defer upstream.Close()
+			c, w := messagesWithCapabilities(t, body, true, tc.caps)
+			if tc.pool != "" {
+				common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{
+					BedrockClaudeValidation: true,
+					PassThroughBodyEnabled:  true,
+					Pool:                    tc.pool,
+				})
+			}
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "claude-opus-4-8")
+			req, err := helper.GetAndValidateClaudeRequest(c)
+			require.NoError(t, err)
+			apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, req))
+			require.Nil(t, apiErr)
+			require.EqualValues(t, 1, attempts.Load())
+			assert.Equal(t, tc.wantNative, sawDocument.Load())
+			assert.Equal(t, !tc.wantNative, sawExtracted.Load())
+			assert.Contains(t, w.Body.String(), "Paris")
+		})
+	}
+}
+
+func TestBedrockServerFailureFallsBackToLocal(t *testing.T) {
+	messagesRelayFixture(t)
+	var attempts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"api_error","message":"upstream overloaded"}}`)
+			return
+		}
+		assert.Empty(t, req.Header.Get("Anthropic-Beta"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"type":"message","role":"assistant","id":"msg_local","model":"claude-opus-4-8","content":[{"type":"text","text":"fallback ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}`)
+	}))
+	defer upstream.Close()
+	c, w := messages(t, `{"model":"claude-opus-4-8","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`, true)
+	common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+	common.SetContextKey(c, constant.ContextKeyOriginalModel, "claude-opus-4-8")
+	req, err := helper.GetAndValidateClaudeRequest(c)
+	require.NoError(t, err)
+	apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, req))
+	require.Nil(t, apiErr)
+	assert.EqualValues(t, 2, attempts.Load())
+	assert.Contains(t, w.Body.String(), "fallback ok")
+}
+
+func TestBedrockSafeguardResultsRequireOutcome(t *testing.T) {
+	for _, results := range []string{
+		`[{"type":"dangerous_tool_use"}]`,
+		`[{"type":"dangerous_tool_use","status":{"type":"completed","tool_uses":{}}}]`,
+		`[{"type":"dangerous_tool_use","status":{"tool_uses":{"toolu_x":{"type":"evaluated"}}}}]`,
+		`[{"type":"dangerous_tool_use","status":{"tool_uses":{"toolu_x":{"type":"evaluated","outcome":"flagged"}}}}]`,
+	} {
+		_, _, check, _ := localMessages(t, fmt.Sprintf(safeguardsRequest, "claude-opus-4-8", true), safeguardsBeta)
+		require.NoError(t, check.Check("message_start", []byte(`{"type":"message_start","message":{"type":"message","id":"msg_a","role":"assistant","model":"claude-opus-4-8","content":[],"usage":{"input_tokens":7,"output_tokens":0}}}`)))
+		delta := fmt.Sprintf(`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_details":null,"safeguard_results":%s},"usage":{"output_tokens":1}}`, results)
+		err := check.Check("message_delta", []byte(delta))
+		require.ErrorContains(t, err, "safeguard")
+	}
+
+	valid := `[{"type":"dangerous_tool_use","status":{"type":"completed","tool_uses":{"toolu_w":{"type":"evaluated","outcome":"not_flagged"}}}}]`
+	_, _, check, _ := localMessages(t, fmt.Sprintf(safeguardsRequest, "claude-opus-4-8", true), safeguardsBeta)
+	require.NoError(t, check.Check("message_start", []byte(`{"type":"message_start","message":{"type":"message","id":"msg_a","role":"assistant","model":"claude-opus-4-8","content":[],"usage":{"input_tokens":7,"output_tokens":0}}}`)))
+	require.NoError(t, check.Check("message_delta", []byte(fmt.Sprintf(`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_details":null,"safeguard_results":%s},"usage":{"output_tokens":1}}`, valid))))
+}
+
+func TestBedrockErrorProfileTypes(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{
+		{400, bedrock.ErrorTypeValidation},
+		{401, bedrock.ErrorTypeUnrecognizedClient},
+		{403, bedrock.ErrorTypeAccessDenied},
+		{408, bedrock.ErrorTypeModelTimeout},
+		{409, bedrock.ErrorTypeValidation},
+		{413, bedrock.ErrorTypeRequestEntityTooLarge},
+		{429, bedrock.ErrorTypeThrottling},
+		{500, bedrock.ErrorTypeInternal},
+		{502, bedrock.ErrorTypeServiceUnavailable},
+		{503, bedrock.ErrorTypeServiceUnavailable},
+		{504, bedrock.ErrorTypeModelTimeout},
+		{529, bedrock.ErrorTypeOverloaded},
+	} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		apiErr := types.NewOpenAIError(fmt.Errorf("upstream failed"), types.ErrorCodeBadResponseStatusCode, tc.status)
+		mapped := bedrock.ApplyErrorProfile(c, apiErr)
+		require.NotNil(t, mapped)
+		assert.Equal(t, tc.status, mapped.StatusCode)
+		assert.Equal(t, tc.want, mapped.ToClaudeError().Type)
+		assert.Equal(t, tc.want, w.Header().Get("x-amzn-ErrorType"))
+		assert.NotEmpty(t, w.Header().Get("x-amzn-requestid"))
+		assert.Equal(t, w.Header().Get(common.RequestIdKey), w.Header().Get("x-amzn-requestid"))
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Set(common.RequestIdKey, "fixed-request-id")
+	mapped := bedrock.ApplyErrorProfile(c, types.NewOpenAIError(fmt.Errorf("too many"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests))
+	require.NotNil(t, mapped)
+	assert.Equal(t, "fixed-request-id", w.Header().Get("x-amzn-requestid"))
+	assert.Equal(t, "fixed-request-id", w.Header().Get(common.RequestIdKey))
+}
+
+func TestBedrockValidationAndUpstreamErrorProfile(t *testing.T) {
+	messagesRelayFixture(t)
+	t.Run("validation", func(t *testing.T) {
+		c, w := messages(t, `{"model":"deepseek-3.2","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, true)
+		_, err := helper.GetAndValidateClaudeRequest(c)
+		require.Error(t, err)
+		var apiErr *types.NewAPIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+		assert.Equal(t, bedrock.ErrorTypeValidation, apiErr.ToClaudeError().Type)
+		assert.Equal(t, bedrock.ErrorTypeValidation, w.Header().Get("x-amzn-ErrorType"))
+	})
+	t.Run("upstream throttled", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`)
+		}))
+		defer upstream.Close()
+		c, w := messages(t, `{"model":"claude-opus-4-8","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, true)
+		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "claude-opus-4-8")
+		req, err := helper.GetAndValidateClaudeRequest(c)
+		require.NoError(t, err)
+		apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, req))
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+		assert.Equal(t, bedrock.ErrorTypeThrottling, apiErr.ToClaudeError().Type)
+		assert.Equal(t, bedrock.ErrorTypeThrottling, w.Header().Get("x-amzn-ErrorType"))
+		assert.NotEmpty(t, w.Header().Get("x-amzn-requestid"))
+	})
+}
+
+func TestBedrockServerFallbackCapabilityAndParseFailure(t *testing.T) {
+	messagesRelayFixture(t)
+	writeBadGateway := func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"api_error","message":"upstream overloaded"}}`)
+	}
+	writeInvalidJSON := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, `{"type":"message",`)
+	}
+	for _, tc := range []struct {
+		name         string
+		caps         map[string]bool
+		first        func(http.ResponseWriter)
+		wantAttempts int32
+		wantErr      bool
+	}{
+		{"fallback disabled by default", nil, writeBadGateway, 1, true},
+		{"fallback enabled by capability", map[string]bool{bedrock.CapabilityServerFallback: true}, writeBadGateway, 2, false},
+		{"parse failure after 200 is not retried", map[string]bool{bedrock.CapabilityServerFallback: true}, writeInvalidJSON, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if attempts.Add(1) == 1 {
+					tc.first(w)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"type":"message","role":"assistant","id":"msg_local","model":"claude-opus-4-8","content":[{"type":"text","text":"fallback ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}`)
+			}))
+			defer upstream.Close()
+			c, w := messagesWithCapabilities(t, `{"model":"claude-opus-4-8","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`, true, tc.caps)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "claude-opus-4-8")
+			req, err := helper.GetAndValidateClaudeRequest(c)
+			require.NoError(t, err)
+			apiErr := relay.ClaudeHelper(c, relaycommon.GenRelayInfoClaude(c, req))
+			assert.EqualValues(t, tc.wantAttempts, attempts.Load())
+			if tc.wantErr {
+				require.NotNil(t, apiErr)
+				if tc.name == "parse failure after 200 is not retried" {
+					assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
+				} else {
+					assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+					assert.Equal(t, bedrock.ErrorTypeServiceUnavailable, apiErr.ToClaudeError().Type)
+				}
+				assert.Empty(t, w.Body.String())
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.Contains(t, w.Body.String(), "fallback ok")
+		})
+	}
+}
+
+func TestBedrockSafeguardResultsBindToolUse(t *testing.T) {
+	const matching = `[{"type":"dangerous_tool_use","status":{"type":"completed","tool_uses":{"toolu_ok":{"type":"evaluated","outcome":"not_flagged"}}}}]`
+	const wrongID = `[{"type":"dangerous_tool_use","status":{"type":"completed","tool_uses":{"toolu_other":{"type":"evaluated","outcome":"not_flagged"}}}}]`
+	const missingStatusType = `[{"type":"dangerous_tool_use","status":{"tool_uses":{"toolu_ok":{"type":"evaluated","outcome":"not_flagged"}}}}]`
+	const missingOutcome = `[{"type":"dangerous_tool_use","status":{"type":"completed","tool_uses":{"toolu_ok":{"type":"evaluated"}}}}]`
+	messageWith := func(results string) string {
+		if results == "" {
+			return `{"type":"message","id":"msg_1","role":"assistant","model":"claude-opus-4-8","content":[{"type":"tool_use","id":"toolu_ok","name":"weather","input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":3}}`
+		}
+		return fmt.Sprintf(`{"type":"message","id":"msg_1","role":"assistant","model":"claude-opus-4-8","content":[{"type":"tool_use","id":"toolu_ok","name":"weather","input":{}}],"stop_reason":"tool_use","safeguard_results":%s,"usage":{"input_tokens":5,"output_tokens":3}}`, results)
+	}
+	for _, tc := range []struct {
+		name    string
+		results string
+		wantErr bool
+	}{
+		{"matching tool_use outcome", matching, false},
+		{"outcome for another tool id", wrongID, true},
+		{"missing status type", missingStatusType, true},
+		{"missing evaluated outcome", missingOutcome, true},
+		{"missing safeguard_results", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, check, _ := localMessages(t, fmt.Sprintf(safeguardsRequest, "claude-opus-4-8", false), safeguardsBeta)
+			err := check.Check("", []byte(messageWith(tc.results)))
+			if tc.wantErr {
+				require.ErrorContains(t, err, "safeguard")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestBedrockPublicModelNames(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"claude-opus-4-8-high", "claude-opus-4-8"},
+		{"claude-sonnet-4-5-max", "claude-sonnet-4-5-20250929"},
+		{"claude-sonnet-4.5", "claude-sonnet-4-5-20250929"},
+		{"us.anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-sonnet-4-5-20250929"},
+		{"claude-3-7-sonnet-latest", "claude-3-7-sonnet-20250219"},
+		{"claude-mythos-preview", "claude-mythos-preview"},
+		{"deepseek-3.2", "deepseek-3.2"},
+		{"glm-5", "glm-5"},
+		{"", ""},
+	} {
+		assert.Equal(t, tc.want, bedrock.PublicModelName(tc.in), tc.in)
+	}
+}
+
+func TestBedrockResponseModelRewriteStripsSuffix(t *testing.T) {
+	c, w, check, req := localMessages(t, `{"model":"claude-opus-4-8-high","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, "")
+	check.SetPublicModel(req.Model)
+	replyText(t, c, "claude-opus-4-8", "ok")
+	require.NoError(t, check.Finish(&dto.Usage{}))
+	assert.Equal(t, "claude-opus-4-8", ojson.Parse(w.Body.String()).Get("model").Str)
 }

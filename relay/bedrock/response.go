@@ -23,12 +23,15 @@ type Response struct {
 	Buffered                []byte
 	rules                   *requestRules
 	model                   string
+	publicModel             string
+	pool                    string
 	stream                  bool
 	started, stopping, done bool
 	blocks                  map[int]*streamBlock
 	structuredText          strings.Builder
 	compactionSeen          bool
 	toolCalled              bool
+	toolUseIDs              []string
 	retryStandardTools      bool
 	pendingStart            string
 	executionID             string
@@ -58,10 +61,31 @@ func Begin(c *gin.Context, model string, stream bool) *Response {
 	rules, _ := value.(*requestRules)
 	r := &Response{
 		rules: rules, model: modelID(model), stream: stream,
-		blocks: make(map[int]*streamBlock), signatures: make(map[string]bool),
+		publicModel: modelID(model),
+		blocks:      make(map[int]*streamBlock), signatures: make(map[string]bool),
 	}
 	c.Set(responseKey, r)
 	return r
+}
+
+// SetPublicModel sets the model ID written into responses. Callers pass the
+// model the client requested; registered aliases resolve to their canonical ID.
+func (r *Response) SetPublicModel(name string) {
+	if r == nil {
+		return
+	}
+	if model := PublicModelName(name); model != "" {
+		r.publicModel = model
+	}
+}
+
+// SetPool records the upstream pool serving the request. It scopes the
+// estimate calibration factors; an empty pool has no calibration.
+func (r *Response) SetPool(pool string) {
+	if r == nil {
+		return
+	}
+	r.pool = strings.TrimSpace(pool)
 }
 
 // Keep the prepared local tool permissions and the request's cache scope.
@@ -173,6 +197,9 @@ func (r *Response) block(block ojson.Result) (*streamBlock, error) {
 		if name == "" || block.Get("id").Str == "" || !block.Get("input").IsObject() {
 			return nil, errors.New("invalid response tool use")
 		}
+		if b.kind == "tool_use" {
+			r.toolUseIDs = append(r.toolUseIDs, block.Get("id").Str)
+		}
 		if b.kind == "server_tool_use" && name == "bash_code_execution" {
 			if r.rules == nil || !r.rules.codeExecution || r.local == nil || !r.local.available("code_execution") || r.executionID != "" {
 				return nil, errors.New("unexpected local execution")
@@ -249,11 +276,30 @@ func (r *Response) stop(final ojson.Result) error {
 		// An explicit review or stop detail is authoritative, even without
 		// a tool block. Never resubmit a decision for another evaluation.
 		results := final.Get("safeguard_results")
-		if final.Get("stop_details").Type != ojson.Null || results.Exists() && (!results.IsArray() || len(results.Array()) > 0) {
+		if final.Get("stop_details").Type != ojson.Null {
 			return nil
+		}
+		if results.Exists() {
+			if !results.IsArray() {
+				return errors.New("invalid safeguard_results")
+			}
+			if len(results.Array()) > 0 {
+				if !validSafeguardResults(results, nil) {
+					return errors.New("safeguard_results missing evaluated tool outcome")
+				}
+				return nil
+			}
 		}
 		if r.rules.requiredTool == "" && r.stream && r.Buffered == nil && results.IsArray() {
 			return errEmptyGuardedTurn
+		}
+	}
+	if r.rules.guarded && len(r.toolUseIDs) > 0 && (reason == "tool_use" || reason == "end_turn") {
+		// A guarded turn that actually produced tool calls must carry a
+		// completed review with an evaluated outcome for every call.
+		results := final.Get("safeguard_results")
+		if !results.Exists() || !results.IsArray() || !validSafeguardResults(results, r.toolUseIDs) {
+			return errors.New("safeguard_results missing evaluated tool outcome")
 		}
 	}
 	if (r.rules.fineToolStreaming || r.rules.guarded) && r.rules.requiredTool != "" && (reason == "end_turn" || reason == "tool_use") {
@@ -274,6 +320,39 @@ func (r *Response) stop(final ojson.Result) error {
 		return validateValue(r.rules.format, r.structuredText.String())
 	}
 	return nil
+}
+
+// validSafeguardResults reports whether a non-empty review actually evaluated a
+// tool call. Presence or a non-empty array alone is not a completed review: at
+// least one status.tool_uses entry must be an evaluated outcome with a result.
+func validSafeguardResults(results ojson.Result, requiredToolUses []string) bool {
+	if !results.IsArray() {
+		return false
+	}
+	evaluated := make(map[string]bool)
+	for _, item := range results.Array() {
+		if item.Get("status.type").Str != "completed" {
+			continue
+		}
+		uses := item.Get("status.tool_uses")
+		if !uses.IsObject() {
+			continue
+		}
+		for id, use := range uses.Map() {
+			if use.Get("type").Str == "evaluated" && use.Get("outcome").Str != "" {
+				evaluated[id] = true
+			}
+		}
+	}
+	if len(evaluated) == 0 {
+		return false
+	}
+	for _, id := range requiredToolUses {
+		if !evaluated[id] {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Response) signature(value string) error {
@@ -496,6 +575,7 @@ func (r *Response) Finish(usage *dto.Usage) error {
 			return errors.New("missing compaction usage")
 		}
 		r.input, r.read, r.written = int64(u.InputTokens), int64(u.CacheReadInputTokens), int64(u.CacheCreationInputTokens)
+		r.output = int64(u.OutputTokens)
 		if r.local != nil && r.local.summary {
 			// The iteration is a local presentation of the original usage.
 			// Retain the upstream adaptor's billing units and semantics.
@@ -510,6 +590,13 @@ func (r *Response) Finish(usage *dto.Usage) error {
 		usage.ClaudeCacheCreation5mTokens = u.GetCacheCreation5mTokens()
 		usage.ClaudeCacheCreation1hTokens = u.GetCacheCreation1hTokens()
 		usage.BillingUsage = dto.NewClaudeMessagesBillingUsage(u)
+	}
+	if usage != nil {
+		if usage.CompletionTokens > 0 {
+			r.output = int64(usage.CompletionTokens)
+		} else {
+			r.output = int64(usage.OutputTokens)
+		}
 	}
 	r.record()
 	return nil

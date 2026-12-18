@@ -484,3 +484,29 @@ func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestExtractChannelAffinityValue_RequestPrefix(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	makeCtx := func(body string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		t.Cleanup(func() { common.CleanupBodyStorage(c) })
+		return c
+	}
+	src := operation_setting.ChannelAffinityKeySource{Type: "request_prefix"}
+	base := extractChannelAffinityValue(makeCtx(`{"model":"claude-sonnet-4.5","system":"sys","tools":[{"name":"a"}],"messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"u1"}}`), src)
+	require.NotEmpty(t, base)
+	require.True(t, strings.HasPrefix(base, "prefix:"))
+
+	// metadata.user_id and other per-request fields do not change the key.
+	same := extractChannelAffinityValue(makeCtx(`{"model":"claude-sonnet-4.5","system":"sys","tools":[{"name":"a"}],"messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"u2"},"temperature":0.9}`), src)
+	assert.Equal(t, base, same)
+
+	// A different prefix (system prompt) yields a different key.
+	other := extractChannelAffinityValue(makeCtx(`{"model":"claude-sonnet-4.5","system":"other","tools":[{"name":"a"}],"messages":[{"role":"user","content":"hello"}]}`), src)
+	assert.NotEqual(t, base, other)
+
+	// Unparseable or model-less bodies have no fallback key.
+	assert.Empty(t, extractChannelAffinityValue(makeCtx(`not json`), src))
+	assert.Empty(t, extractChannelAffinityValue(makeCtx(`{"messages":[]}`), src))
+}

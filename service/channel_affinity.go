@@ -1,6 +1,8 @@
 package service
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"hash/fnv"
 	"maps"
 	"strconv"
@@ -332,9 +334,55 @@ func extractChannelAffinityValue(c *gin.Context, src operation_setting.ChannelAf
 		default:
 			return strings.TrimSpace(res.Raw)
 		}
+	case "request_prefix":
+		return requestPrefixAffinityValue(c)
 	default:
 		return ""
 	}
+}
+
+// requestPrefixAffinityValue derives a stable affinity key from the request
+// prefix: model, system, tools and the first message. It deliberately excludes
+// metadata.user_id and other per-request fields so clients without a session
+// header keep channel affinity across turns of the same conversation.
+func requestPrefixAffinityValue(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return ""
+	}
+	raw, err := storage.Bytes()
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	var body struct {
+		Model    any   `json:"model"`
+		System   any   `json:"system"`
+		Tools    any   `json:"tools"`
+		Messages []any `json:"messages"`
+	}
+	if common.Unmarshal(raw, &body) != nil || body.Model == nil {
+		return ""
+	}
+	prefix := map[string]any{
+		"model":  body.Model,
+		"system": body.System,
+		"tools":  body.Tools,
+	}
+	if model, ok := body.Model.(string); ok {
+		prefix["model"] = strings.ToLower(strings.TrimSpace(model))
+	}
+	if len(body.Messages) > 0 {
+		prefix["first_message"] = body.Messages[0]
+	}
+	encoded, err := common.Marshal(prefix)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(encoded)
+	return "prefix:" + hex.EncodeToString(sum[:])
 }
 
 func buildChannelAffinityCacheKeySuffix(rule operation_setting.ChannelAffinityRule, modelName string, usingGroup string, affinityValue string) string {

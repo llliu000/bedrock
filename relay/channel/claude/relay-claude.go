@@ -131,6 +131,14 @@ func (s *Stream) HandleData(c *gin.Context, info *relaycommon.RelayInfo, data st
 	if claudeResponse.Type == "message_stop" {
 		info.StreamStatus.MarkCompleted()
 	}
+	// Without the Bedrock validation layer there is no Response rewrite hook,
+	// so publish the public canonical model ID here. With validation active the
+	// upstream model is checked first and rewritten after Check.
+	if claudeResponse.Type == "message_start" && claudeResponse.Message != nil && bedrock.Current(c) == nil {
+		if rewritten := bedrock.RewriteMessageStartModel(claudeResponse.Type, []byte(data), bedrock.PublicModelName(info.OriginModelName)); rewritten != nil {
+			data = string(rewritten)
+		}
+	}
 	if info.RelayFormat == types.RelayFormatClaude {
 		FormatClaudeResponseInfo(&claudeResponse, nil, s.ClaudeResponseInfo)
 
@@ -472,7 +480,11 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			return types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
 	case types.RelayFormatClaude:
-		responseData = data
+		if bedrock.Current(c) == nil {
+			responseData = bedrock.RewriteResponseModel(data, bedrock.PublicModelName(info.OriginModelName))
+		} else {
+			responseData = data
+		}
 	case types.RelayFormatGemini:
 		{
 			convertResult, convertErr := service.ConvertResponse(c, info, types.RelayFormatGemini, &claudeResponse)

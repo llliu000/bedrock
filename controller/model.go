@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/modelfingerprint"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
@@ -265,9 +266,40 @@ func (p modelListPolicy) allows(name string) bool {
 	return p.acceptUnsetPrice || helper.HasModelBillingConfig(name)
 }
 
+type canonicalModelEntry struct {
+	Canonical string
+	RawNames  []string
+}
+
+// canonicalModelEntries collapses raw model names onto fingerprint canonical
+// IDs while keeping first-seen order. With claudeOnly, only Claude models are
+// kept (registered fingerprints plus unregistered claude-* names); every other
+// model is dropped from the Claude listing.
+func canonicalModelEntries(names []string, claudeOnly bool) []canonicalModelEntry {
+	index := make(map[string]int, len(names))
+	entries := make([]canonicalModelEntry, 0, len(names))
+	for _, name := range names {
+		canonical := name
+		if resolved, ok := modelfingerprint.Canonical(name); ok {
+			canonical = resolved
+		} else if claudeOnly && !strings.HasPrefix(strings.ToLower(modelfingerprint.NormalizeAlias(name)), "claude-") {
+			continue
+		}
+		if claudeOnly && !strings.HasPrefix(strings.ToLower(canonical), "claude-") {
+			continue
+		}
+		if i, ok := index[canonical]; ok {
+			entries[i].RawNames = append(entries[i].RawNames, name)
+			continue
+		}
+		index[canonical] = len(entries)
+		entries = append(entries, canonicalModelEntry{Canonical: canonical, RawNames: []string{name}})
+	}
+	return entries
+}
+
 func ListModels(c *gin.Context, modelType int) {
 	policy := requestModelListPolicy(c)
-	userModelNames := make([]string, 0)
 	groups, err := getModelListGroups(c)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -277,17 +309,39 @@ func ListModels(c *gin.Context, modelType int) {
 		return
 	}
 	ownerGroups := groups.ownerGroups
+	claudeOnly := modelType == constant.ChannelTypeAnthropic
 	models := service.GetGroupsEnabledModels(ownerGroups)
-	for _, modelName := range models {
-		if !policy.allows(modelName) {
+	entries := canonicalModelEntries(models, claudeOnly)
+	userModelNames := make([]string, 0, len(entries))
+	rawModelNames := make([]string, 0, len(models))
+	for _, entry := range entries {
+		allowed := policy.allows(entry.Canonical)
+		if !allowed {
+			for _, raw := range entry.RawNames {
+				if policy.allows(raw) {
+					allowed = true
+					break
+				}
+			}
+		}
+		if !allowed {
 			continue
 		}
-		userModelNames = append(userModelNames, modelName)
+		userModelNames = append(userModelNames, entry.Canonical)
+		rawModelNames = append(rawModelNames, entry.RawNames...)
 	}
 
 	ownerByModel := map[string]string{}
-	if len(ownerGroups) > 0 {
-		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)
+	if len(ownerGroups) > 0 && len(rawModelNames) > 0 {
+		ownerByRaw := getPreferredModelOwners(rawModelNames, ownerGroups)
+		for _, entry := range entries {
+			for _, raw := range entry.RawNames {
+				if owner := ownerByRaw[raw]; owner != "" {
+					ownerByModel[entry.Canonical] = owner
+					break
+				}
+			}
+		}
 	}
 	userOpenAiModels := make([]dto.OpenAIModels, 0, len(userModelNames))
 	for _, modelName := range userModelNames {
@@ -301,7 +355,7 @@ func ListModels(c *gin.Context, modelType int) {
 			useranthropicModels[i] = dto.AnthropicModel{
 				ID:          model.Id,
 				CreatedAt:   time.Unix(int64(model.Created), 0).UTC().Format(time.RFC3339),
-				DisplayName: model.Id,
+				DisplayName: modelfingerprint.Default().DisplayName(model.Id),
 				Type:        "model",
 			}
 		}
