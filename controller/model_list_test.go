@@ -710,3 +710,43 @@ func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	require.NoError(t, db.First(&stored, user.Id).Error)
 	assert.Equal(t, hashedPassword, stored.Password)
 }
+
+func TestListModelsAnthropicCanonicalDedupe(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&model.User{
+		Id:       1006,
+		Username: "claude-canonical-list-user",
+		Password: "x",
+		Group:    "default",
+		Status:   common.UserStatusEnabled,
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "claude-sonnet-4.5", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "claude-sonnet-4-5-20250929", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "us.anthropic.claude-sonnet-4-5-20250929-v1:0", ChannelId: 2, Enabled: true},
+		{Group: "default", Model: "claude-opus-4-8", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "deepseek-3.2", ChannelId: 1, Enabled: true},
+	}).Error)
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	ctx.Set("id", 1006)
+	ListModels(ctx, constant.ChannelTypeAnthropic)
+	require.Equal(t, http.StatusOK, recorder.Code)
+
+	var payload struct {
+		Data []dto.AnthropicModel `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+	require.Len(t, payload.Data, 2)
+	byID := make(map[string]string, len(payload.Data))
+	for _, item := range payload.Data {
+		byID[item.ID] = item.DisplayName
+	}
+	assert.Equal(t, "Claude Sonnet 4.5", byID["claude-sonnet-4-5-20250929"])
+	assert.Equal(t, "Claude Opus 4.8", byID["claude-opus-4-8"])
+	assert.NotContains(t, byID, "claude-sonnet-4.5")
+	assert.NotContains(t, byID, "deepseek-3.2")
+}

@@ -68,6 +68,10 @@ const CONFIGURATION_BLOCKS = {
       'thinking_to_content',
       'pass_through_body_enabled',
       'bedrock_claude_validation',
+      'allow_cross_fingerprint_mapping',
+      'bedrock_profile',
+      'pool',
+      'capabilities',
       'responses_websocket_enabled',
       'ollama_openai_chat',
       'system_prompt',
@@ -174,6 +178,10 @@ export function getChannelConfigurationState(
       (values.type === 1 && values.force_format) ||
       values.thinking_to_content ||
       values.bedrock_claude_validation ||
+      values.allow_cross_fingerprint_mapping ||
+      values.bedrock_profile?.trim() ||
+      values.pool?.trim() ||
+      hasConfiguredJson(values.capabilities) ||
       (values.type !== CHANNEL_TYPE_ADVANCED_CUSTOM &&
         values.pass_through_body_enabled) ||
       ((supportsResponsesWebSocket(values.type) ||

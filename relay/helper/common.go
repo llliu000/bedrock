@@ -244,9 +244,6 @@ func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) error
 		}
 		data = string(wire)
 		start := check.TakePendingStart()
-		if (resp.Type == "message_start" || start != "") && !c.Writer.Written() {
-			check.MessageHeaders(c.Writer.Header())
-		}
 		if start != "" {
 			if err := writeStreamEvent(c, "message_start", start); err != nil {
 				return err

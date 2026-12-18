@@ -1750,6 +1750,95 @@ test.each([
   }
 )
 
+test('edits pool, capabilities and cross-fingerprint mapping in the channel drawer', async () => {
+  editingChannel = {
+    ...editingChannel,
+    type: 14,
+    setting: JSON.stringify({
+      bedrock_claude_validation: true,
+      pool: 'kiro',
+      capabilities: {
+        native_pdf: true,
+        native_tools: false,
+        future_capability: true,
+      },
+    }),
+  }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+
+  const pool = screen.getByRole('combobox', { name: 'Upstream pool' })
+  expect(pool).toHaveTextContent('kiro')
+  await user.click(pool)
+  await user.click(await screen.findByRole('option', { name: 'ccmax' }))
+
+  await user.click(screen.getByRole('checkbox', { name: 'Native tools' }))
+  await user.click(
+    screen.getByRole('switch', {
+      name: 'Allow cross-fingerprint model mapping',
+    })
+  )
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1] as { setting: string }
+  const saved = JSON.parse(payload.setting)
+  expect(saved.pool).toBe('ccmax')
+  expect(saved.allow_cross_fingerprint_mapping).toBe(true)
+  expect(saved.capabilities).toEqual({
+    native_pdf: true,
+    native_tools: true,
+    future_capability: true,
+  })
+})
+
+test('clears pool, capabilities and cross-fingerprint mapping overrides', async () => {
+  editingChannel = {
+    ...editingChannel,
+    type: 14,
+    setting: JSON.stringify({
+      bedrock_claude_validation: true,
+      pool: 'kiro',
+      allow_cross_fingerprint_mapping: true,
+      capabilities: { native_pdf: true, future_capability: true },
+    }),
+  }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+
+  await user.click(screen.getByRole('combobox', { name: 'Upstream pool' }))
+  await user.click(
+    await screen.findByRole('option', { name: 'Not configured' })
+  )
+  await user.click(
+    screen.getByRole('button', { name: 'Reset to pool defaults' })
+  )
+  await user.click(
+    screen.getByRole('switch', {
+      name: 'Allow cross-fingerprint model mapping',
+    })
+  )
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1] as { setting: string }
+  const saved = JSON.parse(payload.setting)
+  expect(saved.pool).toBeUndefined()
+  // Hidden capability keys survive a reset of the displayed overrides.
+  expect(saved.capabilities).toEqual({ future_capability: true })
+  expect(saved.allow_cross_fingerprint_mapping).toBeUndefined()
+})
+
 test('request processing configuration does not mark the network category as configured', async () => {
   editingChannel = {
     ...editingChannel,

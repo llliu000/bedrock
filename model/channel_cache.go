@@ -135,16 +135,23 @@ func GetRandomSatisfiedChannel(
 	defer channelSyncLock.RUnlock()
 
 	// First, try to find channels with the exact model name.
-	channels, _ := filterCandidateIDs(group2model2channels[group][model], model, filters)
+	channels, emptiedBy := filterCandidateIDs(group2model2channels[group][model], model, filters)
 
 	// If no channels found, try to find channels with the normalized model name.
 	if len(channels) == 0 {
 		normalizedModel := ratio_setting.RoutingMatchModelName(model)
-		channels, _ = filterCandidateIDs(group2model2channels[group][normalizedModel], model, filters)
-	}
-
-	if len(channels) == 0 {
-		return nil, nil
+		var normalizedEmptied dto.ChannelFilterKind
+		if normalizedModel != "" && normalizedModel != model {
+			channels, normalizedEmptied = filterCandidateIDs(group2model2channels[group][normalizedModel], model, filters)
+		}
+		if len(channels) == 0 {
+			// Only an actual capability rejection is reported as such; a
+			// model without any channel stays a plain empty result.
+			if emptiedBy == dto.FilterCapabilities || normalizedEmptied == dto.FilterCapabilities {
+				return nil, &ChannelFilterError{Kind: dto.FilterCapabilities}
+			}
+			return nil, nil
+		}
 	}
 
 	if len(channels) == 1 {

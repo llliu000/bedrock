@@ -14,26 +14,28 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
+	"github.com/QuantumNous/new-api/setting/modelfingerprint"
 	"github.com/gin-gonic/gin"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
+// modelID returns the public canonical model ID for a client or upstream model
+// name. Registered aliases (Kiro dotted names, dated snapshots, Bedrock model
+// IDs and inference profiles, the [1m] shorthand, reasoning-suffixed names)
+// collapse to the same canonical ID. Unknown names keep their spelling
+// (NormalizeAlias leaves non-Claude names untouched) so legacy claude-* IDs
+// still pass the prefix check.
 func modelID(name string) string {
-	for _, prefix := range []string{"us.", "eu.", "global.", "apac.", "jp.", "au."} {
-		if rest, ok := strings.CutPrefix(name, prefix+"anthropic."); ok {
-			name = rest
-			break
+	if canonical, ok := modelfingerprint.Canonical(name); ok {
+		return canonical
+	}
+	if base := reasoningBase(name); base != "" && base != name {
+		if canonical, ok := modelfingerprint.Canonical(base); ok {
+			return canonical
 		}
+		return modelfingerprint.NormalizeAlias(base)
 	}
-	name = strings.TrimPrefix(name, "anthropic.")
-	name = strings.TrimSuffix(strings.TrimSuffix(name, ":0"), "-v1")
-	switch name {
-	case "claude-3-7-sonnet-20250219", "claude-opus-4-20250514", "claude-sonnet-4-20250514",
-		"claude-opus-4-1-20250805", "claude-sonnet-4-5-20250929", "claude-haiku-4-5-20251001", "claude-opus-4-5-20251101":
-		return name[:len(name)-len("-YYYYMMDD")]
-	default:
-		return name
-	}
+	return modelfingerprint.NormalizeAlias(name)
 }
 
 type requestRules struct {
@@ -114,8 +116,14 @@ func ValidateRequest(c *gin.Context, req *dto.ClaudeRequest, readPDF func([]byte
 	if base, _, ok, err := reasoning.ParseClaudeModelSuffix(req.Model, true); ok && err == nil {
 		rules.model = modelID(base)
 	}
-	// Check native thinking modes against the client's model before routing.
-	// Other compatibility features remain shared by the Claude family.
+	// Model identity is validated against the fingerprint registry: registered
+	// Claude aliases resolve to their canonical "claude-*" ID, and unregistered
+	// names must still look like a Claude model. Non-Claude models (DeepSeek,
+	// GLM, GPT, ...) are rejected here and never reach a Bedrock Messages
+	// channel.
+	if model, ok := modelfingerprint.Default().Lookup(rules.model); ok {
+		rules.model = model.CanonicalID
+	}
 	if id, ok := strings.CutPrefix(rules.model, "claude-"); !ok || id == "" || strings.ContainsAny(id, " \t\r\n") {
 		return errors.New("unsupported Claude model ID")
 	}

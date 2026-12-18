@@ -7835,6 +7835,20 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Upstream pool": "Pool en amont",
+    "Maps canonical Claude model names to the upstream names of the selected pool. Leave unset to keep the channel model names unchanged.": "Associe les noms de modèles Claude canoniques aux noms amont du pool sélectionné. Laissez vide pour conserver les noms de modèles du canal.",
+    "Bedrock channel capabilities": "Capacités du canal Bedrock",
+    "Native PDF": "PDF natif",
+    "Native tools": "Outils natifs",
+    "Fine-grained tool streaming": "Streaming d'outils à grain fin",
+    "Computer use": "Utilisation de l'ordinateur",
+    "Safeguards": "Garde-fous",
+    "Thinking": "Réflexion",
+    "5xx fallback": "Repli 5xx",
+    "Checked enables the capability, unchecked disables it, and a mixed checkbox inherits the selected pool model matrix. Explicit values are stored as a JSON object; other capability keys are preserved.": "Cochée active la capacité, décochée la désactive, et un état mixte hérite de la matrice de modèles du pool sélectionné. Les valeurs explicites sont stockées dans un objet JSON ; les autres clés de capacité sont conservées.",
+    "Allow cross-fingerprint model mapping": "Autoriser le mappage de modèles inter-empreintes",
+    "Allow model_mapping to target a different model fingerprint or a custom upstream model name. Off rejects mappings that change the model.": "Autorise model_mapping à cibler une autre empreinte de modèle ou un nom de modèle amont personnalisé. Désactivé, les mappages qui changent de modèle sont refusés.",
+    "Reset to pool defaults": "Réinitialiser aux valeurs par défaut du pool"
   }
 }

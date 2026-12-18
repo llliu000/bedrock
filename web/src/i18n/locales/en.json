@@ -7835,6 +7835,20 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Upstream pool": "Upstream pool",
+    "Maps canonical Claude model names to the upstream names of the selected pool. Leave unset to keep the channel model names unchanged.": "Maps canonical Claude model names to the upstream names of the selected pool. Leave unset to keep the channel model names unchanged.",
+    "Bedrock channel capabilities": "Bedrock channel capabilities",
+    "Native PDF": "Native PDF",
+    "Native tools": "Native tools",
+    "Fine-grained tool streaming": "Fine-grained tool streaming",
+    "Computer use": "Computer use",
+    "Safeguards": "Safeguards",
+    "Thinking": "Thinking",
+    "5xx fallback": "5xx fallback",
+    "Checked enables the capability, unchecked disables it, and a mixed checkbox inherits the selected pool model matrix. Explicit values are stored as a JSON object; other capability keys are preserved.": "Checked enables the capability, unchecked disables it, and a mixed checkbox inherits the selected pool model matrix. Explicit values are stored as a JSON object; other capability keys are preserved.",
+    "Allow cross-fingerprint model mapping": "Allow cross-fingerprint model mapping",
+    "Allow model_mapping to target a different model fingerprint or a custom upstream model name. Off rejects mappings that change the model.": "Allow model_mapping to target a different model fingerprint or a custom upstream model name. Off rejects mappings that change the model.",
+    "Reset to pool defaults": "Reset to pool defaults"
   }
 }

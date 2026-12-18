@@ -1,0 +1,953 @@
+{
+  "version": "2026-12-16.v2",
+  "capability_profile": "claude-bedrock-v1",
+  "pool_capability_matrix": {
+    "ccmax": {
+      "prompt_cache": true,
+      "context_1m": "per-model",
+      "thinking": true,
+      "computer_use": "per-model",
+      "native_pdf": true,
+      "native_tools": true,
+      "fine_grained_tool_streaming": "per-model",
+      "safeguards": false,
+      "fallback_on_5xx": true,
+      "files_api": false,
+      "server_side_tools": false
+    },
+    "kiro": {
+      "prompt_cache": true,
+      "context_1m": false,
+      "thinking": true,
+      "computer_use": false,
+      "native_pdf": false,
+      "native_tools": true,
+      "fine_grained_tool_streaming": false,
+      "safeguards": false,
+      "fallback_on_5xx": true,
+      "files_api": false,
+      "server_side_tools": false
+    },
+    "bedrock": {
+      "prompt_cache": true,
+      "context_1m": "per-model",
+      "thinking": true,
+      "computer_use": "per-model",
+      "native_pdf": true,
+      "native_tools": true,
+      "fine_grained_tool_streaming": true,
+      "safeguards": true,
+      "fallback_on_5xx": false,
+      "files_api": false,
+      "server_side_tools": false
+    }
+  },
+  "models": [
+    {
+      "canonical_id": "claude-fable-5-2",
+      "normalized_id": "claude-fable-5-2",
+      "display_name": "Claude Fable 5.2",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "aliases": [
+        "claude-fable-5-2",
+        "claude.fable.5.2"
+      ],
+      "pools": {
+        "ccmax": "claude-fable-5-2",
+        "kiro": "claude-fable-5.2",
+        "bedrock": "anthropic.claude-fable-5-2"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-opus-5-5",
+      "normalized_id": "claude-opus-5-5",
+      "display_name": "Claude Opus 5.5",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "aliases": [
+        "claude-opus-5-5",
+        "claude.opus.5.5"
+      ],
+      "pools": {
+        "ccmax": "claude-opus-5-5",
+        "kiro": "claude-opus-5.5",
+        "bedrock": "anthropic.claude-opus-5-5"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-sonnet-5-5",
+      "normalized_id": "claude-sonnet-5-5",
+      "display_name": "Claude Sonnet 5.5",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "aliases": [
+        "claude-sonnet-5-5",
+        "claude.sonnet.5.5"
+      ],
+      "pools": {
+        "ccmax": "claude-sonnet-5-5",
+        "kiro": "claude-sonnet-5.5",
+        "bedrock": "anthropic.claude-sonnet-5-5"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-haiku-5-5",
+      "normalized_id": "claude-haiku-5-5",
+      "display_name": "Claude Haiku 5.5",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "aliases": [
+        "claude-haiku-5-5",
+        "claude.haiku.5.5"
+      ],
+      "pools": {
+        "ccmax": "claude-haiku-5-5",
+        "kiro": "claude-haiku-5.5",
+        "bedrock": "anthropic.claude-haiku-5-5"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-mythos-5-2",
+      "normalized_id": "claude-mythos-5-2",
+      "display_name": "Claude Mythos 5.2",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [],
+      "aliases": [
+        "claude-mythos-5-2",
+        "claude.mythos.5.2"
+      ],
+      "pools": {
+        "ccmax": "claude-mythos-5-2",
+        "kiro": null,
+        "bedrock": "anthropic.claude-mythos-5-2"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-fable-5-1",
+      "normalized_id": "claude-fable-5-1",
+      "display_name": "Claude Fable 5.1",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "aliases": [
+        "claude-fable-5-1",
+        "claude.fable.5.1"
+      ],
+      "pools": {
+        "ccmax": "claude-fable-5-1",
+        "kiro": "claude-fable-5.1",
+        "bedrock": "anthropic.claude-fable-5-1"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-mythos-5-1",
+      "normalized_id": "claude-mythos-5-1",
+      "display_name": "Claude Mythos 5.1",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [],
+      "aliases": [
+        "claude-mythos-5-1",
+        "claude.mythos.5.1"
+      ],
+      "pools": {
+        "ccmax": "claude-mythos-5-1",
+        "kiro": "claude-mythos-5.1",
+        "bedrock": "anthropic.claude-mythos-5-1"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-fable-5",
+      "normalized_id": "claude-fable-5",
+      "display_name": "Claude Fable 5",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "aliases": [
+        "claude-fable-5",
+        "claude.fable.5"
+      ],
+      "pools": {
+        "ccmax": "claude-fable-5",
+        "kiro": "claude-fable-5",
+        "bedrock": "anthropic.claude-fable-5"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-mythos-5",
+      "normalized_id": "claude-mythos-5",
+      "display_name": "Claude Mythos 5",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [],
+      "aliases": [
+        "claude-mythos-5",
+        "claude.mythos.5"
+      ],
+      "pools": {
+        "ccmax": "claude-mythos-5",
+        "kiro": "claude-mythos-5",
+        "bedrock": "anthropic.claude-mythos-5"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-opus-5",
+      "normalized_id": "claude-opus-5",
+      "display_name": "Claude Opus 5",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "aliases": [
+        "claude-opus-5",
+        "claude.opus.5"
+      ],
+      "pools": {
+        "ccmax": "claude-opus-5",
+        "kiro": "claude-opus-5",
+        "bedrock": "anthropic.claude-opus-5"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-opus-4-8",
+      "normalized_id": "claude-opus-4-8",
+      "display_name": "Claude Opus 4.8",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "aliases": [
+        "claude-opus-4-8",
+        "claude.opus.4.8"
+      ],
+      "pools": {
+        "ccmax": "claude-opus-4-8",
+        "kiro": "claude-opus-4.8",
+        "bedrock": "anthropic.claude-opus-4-8"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-opus-4-7",
+      "normalized_id": "claude-opus-4-7",
+      "display_name": "Claude Opus 4.7",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "aliases": [
+        "claude-opus-4-7",
+        "claude.opus.4.7"
+      ],
+      "pools": {
+        "ccmax": "claude-opus-4-7",
+        "kiro": "claude-opus-4.7",
+        "bedrock": "anthropic.claude-opus-4-7"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-opus-4-6",
+      "normalized_id": "claude-opus-4-6",
+      "display_name": "Claude Opus 4.6",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "aliases": [
+        "claude-opus-4-6",
+        "claude.opus.4.6"
+      ],
+      "pools": {
+        "ccmax": "claude-opus-4-6",
+        "kiro": "claude-opus-4.6",
+        "bedrock": "anthropic.claude-opus-4-6-v1"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-sonnet-5",
+      "normalized_id": "claude-sonnet-5",
+      "display_name": "Claude Sonnet 5",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "aliases": [
+        "claude-sonnet-5",
+        "claude.sonnet.5"
+      ],
+      "pools": {
+        "ccmax": "claude-sonnet-5",
+        "kiro": "claude-sonnet-5",
+        "bedrock": "anthropic.claude-sonnet-5"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-sonnet-4-6",
+      "normalized_id": "claude-sonnet-4-6",
+      "display_name": "Claude Sonnet 4.6",
+      "context_window": 1000000,
+      "max_output_tokens": 128000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "aliases": [
+        "claude-sonnet-4",
+        "claude-sonnet-4-6",
+        "claude.sonnet.4",
+        "claude.sonnet.4.6"
+      ],
+      "pools": {
+        "ccmax": "claude-sonnet-4-6",
+        "kiro": "claude-sonnet-4.6",
+        "bedrock": "anthropic.claude-sonnet-4-6"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": true,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-opus-4-5-20251101",
+      "normalized_id": "claude-opus-4-5",
+      "display_name": "Claude Opus 4.5",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "aliases": [
+        "claude-opus-4-5",
+        "claude-opus-4-5-20251101",
+        "claude.opus.4.5",
+        "claude.opus.4.5.20251101"
+      ],
+      "pools": {
+        "ccmax": "claude-opus-4-5-20251101",
+        "kiro": "claude-opus-4.5",
+        "bedrock": "us.anthropic.claude-opus-4-5-20251101-v1:0"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": false,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": false,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-opus-4-1-20250805",
+      "normalized_id": "claude-opus-4-1",
+      "display_name": "Claude Opus 4.1",
+      "context_window": 200000,
+      "max_output_tokens": 32000,
+      "reasoning_levels": [],
+      "aliases": [
+        "claude-opus-4-1",
+        "claude-opus-4-1-20250805",
+        "claude.opus.4.1",
+        "claude.opus.4.1.20250805"
+      ],
+      "pools": {
+        "ccmax": "claude-opus-4-1-20250805",
+        "kiro": null,
+        "bedrock": "us.anthropic.claude-opus-4-1-20250805-v1:0"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": false,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": false,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-opus-4-20250514",
+      "normalized_id": "claude-opus-4",
+      "display_name": "Claude Opus 4",
+      "context_window": 200000,
+      "max_output_tokens": 32000,
+      "reasoning_levels": [],
+      "aliases": [
+        "claude-opus-4",
+        "claude-opus-4-20250514",
+        "claude.opus.4",
+        "claude.opus.4.20250514"
+      ],
+      "pools": {
+        "ccmax": "claude-opus-4-20250514",
+        "kiro": null,
+        "bedrock": "us.anthropic.claude-opus-4-20250514-v1:0"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": false,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": false,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-sonnet-4-5-20250929",
+      "normalized_id": "claude-sonnet-4-5",
+      "display_name": "Claude Sonnet 4.5",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "aliases": [
+        "claude-sonnet-4-5",
+        "claude-sonnet-4-5-20250929",
+        "claude.sonnet.4.5",
+        "claude.sonnet.4.5.20250929"
+      ],
+      "pools": {
+        "ccmax": "claude-sonnet-4-5-20250929",
+        "kiro": "claude-sonnet-4.5",
+        "bedrock": "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": false,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": false,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-sonnet-4-20250514",
+      "normalized_id": "claude-sonnet-4",
+      "display_name": "Claude Sonnet 4",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "reasoning_levels": [],
+      "aliases": [
+        "claude-sonnet-4",
+        "claude-sonnet-4-20250514",
+        "claude.sonnet.4",
+        "claude.sonnet.4.20250514"
+      ],
+      "pools": {
+        "ccmax": "claude-sonnet-4-20250514",
+        "kiro": "claude-sonnet-4",
+        "bedrock": "us.anthropic.claude-sonnet-4-20250514-v1:0"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": false,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": false,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-haiku-4-5-20251001",
+      "normalized_id": "claude-haiku-4-5",
+      "display_name": "Claude Haiku 4.5",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "aliases": [
+        "claude-haiku-4-5",
+        "claude-haiku-4-5-20251001",
+        "claude.haiku.4.5",
+        "claude.haiku.4.5.20251001"
+      ],
+      "pools": {
+        "ccmax": "claude-haiku-4-5-20251001",
+        "kiro": "claude-haiku-4.5",
+        "bedrock": "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": false,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": false,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-3-7-sonnet-20250219",
+      "normalized_id": "claude-3-7-sonnet",
+      "display_name": "Claude 3.7 Sonnet",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "reasoning_levels": [],
+      "aliases": [
+        "claude-3-7-sonnet",
+        "claude-3-7-sonnet-20250219",
+        "claude.3.7.sonnet",
+        "claude.3.7.sonnet.20250219"
+      ],
+      "pools": {
+        "ccmax": "claude-3-7-sonnet-20250219",
+        "kiro": null,
+        "bedrock": "us.anthropic.claude-3-7-sonnet-20250219-v1:0"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": false,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "output_128k": false,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false,
+        "output_128k_beta": true
+      }
+    },
+    {
+      "canonical_id": "claude-3-5-sonnet-20241022",
+      "normalized_id": "claude-3-5-sonnet",
+      "display_name": "Claude 3.5 Sonnet v2",
+      "context_window": 200000,
+      "max_output_tokens": 8192,
+      "reasoning_levels": [],
+      "aliases": [
+        "claude-3-5-sonnet",
+        "claude-3-5-sonnet-20241022",
+        "claude.3.5.sonnet",
+        "claude.3.5.sonnet.20241022"
+      ],
+      "pools": {
+        "ccmax": "claude-3-5-sonnet-20241022",
+        "kiro": null,
+        "bedrock": "us.anthropic.claude-3-5-sonnet-20241022-v2:0"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": false,
+        "thinking": false,
+        "interleaved_thinking": false,
+        "fine_grained_tool_streaming": false,
+        "computer_use": false,
+        "output_128k": false,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-3-5-haiku-20241022",
+      "normalized_id": "claude-3-5-haiku",
+      "display_name": "Claude 3.5 Haiku",
+      "context_window": 200000,
+      "max_output_tokens": 8192,
+      "reasoning_levels": [],
+      "aliases": [
+        "claude-3-5-haiku",
+        "claude-3-5-haiku-20241022",
+        "claude.3.5.haiku",
+        "claude.3.5.haiku.20241022"
+      ],
+      "pools": {
+        "ccmax": "claude-3-5-haiku-20241022",
+        "kiro": null,
+        "bedrock": "us.anthropic.claude-3-5-haiku-20241022-v1:0"
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "prompt_cache_ttl_1h": true,
+        "context_1m": false,
+        "thinking": false,
+        "interleaved_thinking": false,
+        "fine_grained_tool_streaming": false,
+        "computer_use": false,
+        "output_128k": false,
+        "files_api": false,
+        "server_side_tools": false,
+        "mcp_connector": false,
+        "batch": false,
+        "auto_cache_top_level": false
+      }
+    },
+    {
+      "canonical_id": "claude-mythos-preview",
+      "normalized_id": "claude-mythos-preview",
+      "display_name": "Claude Mythos Preview",
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "reasoning_levels": [
+        "low",
+        "medium",
+        "high",
+        "max"
+      ],
+      "aliases": [
+        "claude-mythos-preview"
+      ],
+      "pools": {
+        "ccmax": null,
+        "kiro": null,
+        "bedrock": null
+      },
+      "capabilities": {
+        "prompt_cache": true,
+        "thinking": true,
+        "interleaved_thinking": true,
+        "fine_grained_tool_streaming": true,
+        "computer_use": "model-dependent",
+        "context_1m": false,
+        "files_api": false,
+        "batch": false
+      }
+    }
+  ]
+}

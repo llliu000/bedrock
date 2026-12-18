@@ -13,15 +13,27 @@ import (
 )
 
 type ChannelSettings struct {
-	TaskPluginKey             string `json:"task_plugin_key,omitempty"`
-	ForceFormat               bool   `json:"force_format,omitempty"`
-	ThinkingToContent         bool   `json:"thinking_to_content,omitempty"`
-	Proxy                     string `json:"proxy"`
-	PassThroughBodyEnabled    bool   `json:"pass_through_body_enabled,omitempty"`
-	BedrockClaudeValidation   bool   `json:"bedrock_claude_validation,omitempty"`
-	ResponsesWebSocketEnabled bool   `json:"responses_websocket_enabled,omitempty"`
-	SystemPrompt              string `json:"system_prompt,omitempty"`
-	SystemPromptOverride      bool   `json:"system_prompt_override,omitempty"`
+	TaskPluginKey           string `json:"task_plugin_key,omitempty"`
+	ForceFormat             bool   `json:"force_format,omitempty"`
+	ThinkingToContent       bool   `json:"thinking_to_content,omitempty"`
+	Proxy                   string `json:"proxy"`
+	PassThroughBodyEnabled  bool   `json:"pass_through_body_enabled,omitempty"`
+	BedrockClaudeValidation bool   `json:"bedrock_claude_validation,omitempty"`
+	// BedrockProfile names the capability profile this channel serves
+	// (for example claude-bedrock-v1). Pool names the upstream pool whose
+	// model names resolve through the fingerprint registry (ccmax, kiro,
+	// bedrock). Capabilities are explicit channel opt-ins; anything not
+	// declared is treated as unsupported.
+	BedrockProfile string          `json:"bedrock_profile,omitempty"`
+	Pool           string          `json:"pool,omitempty"`
+	Capabilities   map[string]bool `json:"capabilities,omitempty"`
+	// AllowCrossFingerprintMapping lifts the default refusal of model_mapping
+	// entries that point at a different fingerprint or an unregistered upstream
+	// model. Off keeps the channel bound to the requested model's fingerprint.
+	AllowCrossFingerprintMapping bool   `json:"allow_cross_fingerprint_mapping,omitempty"`
+	ResponsesWebSocketEnabled    bool   `json:"responses_websocket_enabled,omitempty"`
+	SystemPrompt                 string `json:"system_prompt,omitempty"`
+	SystemPromptOverride         bool   `json:"system_prompt_override,omitempty"`
 	// TaskExtendPluginKeys lists the task plugins a New API channel (type 60)
 	// is extended with. The upstream gateway may host many plugins, so the
 	// channel serves every listed plugin's models while the request still pins
@@ -44,6 +56,15 @@ type ChannelSettings struct {
 	// RequestPlugins lists the request plugin instances the channel binds,
 	// by instance id, in run order.
 	RequestPlugins []string `json:"request_plugins,omitempty"`
+}
+
+// Capability reports whether the channel explicitly declared a capability.
+// Undeclared capabilities are unsupported (conservative default).
+func (s ChannelSettings) Capability(name string) bool {
+	if len(s.Capabilities) == 0 {
+		return false
+	}
+	return s.Capabilities[name]
 }
 
 // BindsTaskPlugin reports whether the channel is bound to the task plugin,

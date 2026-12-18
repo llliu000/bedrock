@@ -274,6 +274,13 @@ export const channelFormSchema = z
     no_charge_empty_failure: z.boolean().optional(),
     pass_through_body_enabled: z.boolean().optional(),
     bedrock_claude_validation: z.boolean().optional(),
+    allow_cross_fingerprint_mapping: z.boolean().optional(),
+    bedrock_profile: z.string().optional(),
+    pool: z.string().optional(),
+    capabilities: z
+      .string()
+      .optional()
+      .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
     responses_websocket_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
@@ -482,6 +489,10 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   no_charge_empty_failure: false,
   pass_through_body_enabled: false,
   bedrock_claude_validation: false,
+  allow_cross_fingerprint_mapping: false,
+  bedrock_profile: '',
+  pool: '',
+  capabilities: '',
   responses_websocket_enabled: false,
   system_prompt: '',
   system_prompt_override: false,
@@ -536,6 +547,10 @@ export function transformChannelToFormDefaults(
     no_charge_empty_failure: false,
     pass_through_body_enabled: false,
     bedrock_claude_validation: false,
+    allow_cross_fingerprint_mapping: false,
+    bedrock_profile: '',
+    pool: '',
+    capabilities: '',
     responses_websocket_enabled: false,
     system_prompt: '',
     system_prompt_override: false,
@@ -565,6 +580,13 @@ export function transformChannelToFormDefaults(
         no_charge_empty_failure: parsed.no_charge_empty_failure === true,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         bedrock_claude_validation: parsed.bedrock_claude_validation === true,
+        allow_cross_fingerprint_mapping:
+          parsed.allow_cross_fingerprint_mapping === true,
+        bedrock_profile: parsed.bedrock_profile || '',
+        pool: parsed.pool || '',
+        capabilities: isJsonObjectValue(parsed.capabilities)
+          ? JSON.stringify(parsed.capabilities)
+          : '',
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
         system_prompt: parsed.system_prompt || '',
@@ -707,7 +729,32 @@ export function transformChannelToFormDefaults(
  * Build the setting JSON string from form extra settings
  */
 export function buildSettingJSON(formData: ChannelFormValues): string {
-  const settingObj: Record<string, unknown> = {
+  // Start from the channel's existing setting JSON so fields this form does
+  // not know about (bedrock_profile, pool, capabilities, future options) are
+  // preserved instead of being wiped on save.
+  const settingObj: Record<string, unknown> = {}
+  if (formData.setting?.trim()) {
+    try {
+      const parsed = JSON.parse(formData.setting)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        Object.assign(settingObj, parsed)
+      }
+    } catch {
+      // Invalid stored JSON: rebuild from the form fields instead.
+    }
+  }
+  let capabilities: Record<string, unknown> | undefined
+  if (formData.capabilities?.trim()) {
+    try {
+      const parsed = JSON.parse(formData.capabilities)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        capabilities = parsed as Record<string, unknown>
+      }
+    } catch {
+      // The schema rejects invalid JSON before submit.
+    }
+  }
+  Object.assign(settingObj, {
     task_plugin_key:
       formData.type === CHANNEL_TYPE_TASK_PLUGIN
         ? formData.task_plugin_key?.trim() || ''
@@ -725,6 +772,11 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     proxy: formData.proxy?.trim() || '',
     pass_through_body_enabled: formData.pass_through_body_enabled === true,
     bedrock_claude_validation: formData.bedrock_claude_validation || undefined,
+    allow_cross_fingerprint_mapping:
+      formData.allow_cross_fingerprint_mapping === true ? true : undefined,
+    bedrock_profile: formData.bedrock_profile?.trim() || undefined,
+    pool: formData.pool?.trim() || undefined,
+    capabilities,
     // A plugin channel shows the switch only when its plugin can serve it.
     responses_websocket_enabled:
       (supportsResponsesWebSocket(formData.type) ||
@@ -732,13 +784,21 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
       formData.responses_websocket_enabled === true,
     system_prompt: formData.system_prompt || '',
     system_prompt_override: formData.system_prompt_override || false,
-  }
+  })
 
   const protocol = normalizeHttpProtocol(formData.http_protocol)
   const shards =
     protocol === HTTP_PROTOCOL_HTTP1
       ? 1
       : normalizeHttp2ConnectionShards(formData.http2_connection_shards)
+
+  // These fields are omitted when they carry their defaults. Drop any value
+  // inherited from the previous setting JSON so switching back to a default
+  // actually removes the stale key.
+  delete settingObj.http_protocol
+  delete settingObj.http2_connection_shards
+  delete settingObj.tls_insecure_skip_verify
+  delete settingObj.no_charge_empty_failure
 
   // Omit defaults so unchanged channels keep equivalent JSON.
   if (protocol === HTTP_PROTOCOL_HTTP1) {

@@ -934,4 +934,13 @@ export const STATIC_I18N_KEYS = [
   'Channel priorities changed. Refresh and try again.',
   'Invalid channel priority move',
   'Channel priority is outside the sortable range',
+  // Bedrock channel capability labels, rendered through a key map.
+  'Native PDF',
+  'Native tools',
+  'Fine-grained tool streaming',
+  'Computer use',
+  'Safeguards',
+  'Prompt caching',
+  'Thinking',
+  '5xx fallback',
 ] as const

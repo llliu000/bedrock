@@ -119,6 +119,10 @@ export interface ChannelSettings {
   proxy?: string
   pass_through_body_enabled?: boolean
   bedrock_claude_validation?: boolean
+  bedrock_profile?: string
+  pool?: string
+  capabilities?: Record<string, boolean>
+  allow_cross_fingerprint_mapping?: boolean
   responses_websocket_enabled?: boolean
   system_prompt?: string
   system_prompt_override?: boolean

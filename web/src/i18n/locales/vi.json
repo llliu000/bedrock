@@ -7835,6 +7835,20 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Upstream pool": "Pool thượng nguồn",
+    "Maps canonical Claude model names to the upstream names of the selected pool. Leave unset to keep the channel model names unchanged.": "Ánh xạ tên mô hình Claude chuẩn sang tên mô hình của pool thượng nguồn đã chọn. Để trống để giữ nguyên tên mô hình của kênh.",
+    "Bedrock channel capabilities": "Năng lực kênh Bedrock",
+    "Native PDF": "PDF gốc",
+    "Native tools": "Công cụ gốc",
+    "Fine-grained tool streaming": "Truyền luồng công cụ chi tiết",
+    "Computer use": "Sử dụng máy tính",
+    "Safeguards": "Cơ chế bảo vệ",
+    "Thinking": "Suy nghĩ",
+    "5xx fallback": "Dự phòng 5xx",
+    "Checked enables the capability, unchecked disables it, and a mixed checkbox inherits the selected pool model matrix. Explicit values are stored as a JSON object; other capability keys are preserved.": "Chọn sẽ bật năng lực, bỏ chọn sẽ tắt, trạng thái hỗn hợp kế thừa ma trận năng lực của pool đã chọn. Giá trị rõ ràng được lưu dưới dạng đối tượng JSON; các khóa năng lực khác được giữ nguyên.",
+    "Allow cross-fingerprint model mapping": "Cho phép ánh xạ mô hình khác dấu vân tay",
+    "Allow model_mapping to target a different model fingerprint or a custom upstream model name. Off rejects mappings that change the model.": "Cho phép model_mapping trỏ tới dấu vân tay mô hình khác hoặc tên mô hình thượng nguồn tùy chỉnh. Khi tắt, các ánh xạ thay đổi mô hình sẽ bị từ chối.",
+    "Reset to pool defaults": "Đặt lại theo mặc định của pool"
   }
 }

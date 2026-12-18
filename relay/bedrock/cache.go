@@ -4,8 +4,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"hash"
-	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +23,7 @@ type prefixCache struct {
 	model                string
 	total, read, written int
 	estimate             int
+	rawEstimate          int
 	shortTextTokens      int
 	nonText              bool
 	pending              strings.Builder
@@ -44,7 +43,10 @@ func (r *Response) CachePrefixes() error {
 	p := &prefixCache{}
 	p.model = r.rules.model
 	p.digest = sha256.New()
-	fmt.Fprintf(p.digest, "%s/%s", r.scope, p.model)
+	// The prefix cache is keyed by the model fingerprint and the request
+	// prefix only: never the user ID, channel ID or metadata.user_id. Requests
+	// with identical prefixes share a cache boundary no matter who sends them.
+	p.digest.Write([]byte(p.model))
 	for _, t := range req.GetTools() {
 		if err := p.block("tool", t, ""); err != nil {
 			return err
@@ -64,18 +66,22 @@ func (r *Response) CachePrefixes() error {
 			return err
 		}
 	}
-	p.estimate = p.total + tokenkit.Estimate(p.model, p.pending.String())
+	rawEstimate := p.total + tokenkit.Estimate(p.model, p.pending.String())
 	// Some compatible endpoints count just the text. Only consider a
 	// fallback when a single plain turn is shorter than its role framing.
 	// Estimate the complete turn with the requested model's tokenizer family.
 	if r.rules.breakpoints == 0 && req.System == nil && req.Tools == nil && !p.nonText &&
-		len(req.Messages) == 1 && req.Messages[0].Role == "user" && p.estimate > 0 {
+		len(req.Messages) == 1 && req.Messages[0].Role == "user" && rawEstimate > 0 {
 		const prefix, suffix = "user\n", "\nassistant\n"
-		if p.estimate < tokenkit.Estimate(p.model, prefix+suffix) {
-			p.shortTextTokens = p.estimate
-			p.estimate = tokenkit.Estimate(p.model, prefix+p.pending.String()+suffix)
+		if rawEstimate < tokenkit.Estimate(p.model, prefix+suffix) {
+			p.shortTextTokens = rawEstimate
+			rawEstimate = tokenkit.Estimate(p.model, prefix+p.pending.String()+suffix)
 		}
 	}
+	p.rawEstimate = rawEstimate
+	// Per-pool calibration applies to local estimates only. The provider's
+	// reported usage remains the source for client usage and billing.
+	p.estimate = ApplyCalibration(r.pool, p.model, rawEstimate)
 	p.pending.Reset()
 	p.digest = nil
 	r.cache = p
@@ -138,17 +144,14 @@ func (p *prefixCache) block(role string, block any, ttl string) error {
 	if ttl == "" {
 		return nil
 	}
-	cache := shortPrefixes
-	if ttl == "1h" {
-		cache = longPrefixes
-	}
+	long := ttl == "1h"
 	start := 0
 	for i := range min(p.count, len(p.recent)) {
 		entry := &p.recent[(p.count-1-i)%len(p.recent)]
 		key := string(entry.digest[:])
-		if tokens, hit, _ := cache.Get(key); hit {
+		if tokens, hit := prefixCacheGet(key, long); hit {
 			p.total, p.read, start = tokens, tokens, entry.end
-			cache.Set(key, tokens)
+			prefixCacheSet(key, tokens, long)
 			break
 		}
 	}
@@ -158,7 +161,7 @@ func (p *prefixCache) block(role string, block any, ttl string) error {
 	const minimumPrefixTokens = 512
 	if p.total >= minimumPrefixTokens {
 		p.written = p.total - p.read
-		cache.Set(string(slot.digest[:]), p.total)
+		prefixCacheSet(string(slot.digest[:]), p.total, long)
 	}
 	return nil
 }
@@ -177,20 +180,6 @@ func (r *Response) LocalCacheStatus() string {
 		return "write"
 	default:
 		return "below-minimum"
-	}
-}
-
-// Report estimates based on the unmodified request, independently of the
-// prompts and tool schemas added later by the compatibility layer.
-func (r *Response) InputHeaders(h http.Header) {
-	if r.cache == nil {
-		return
-	}
-	h.Set("X-New-API-Input-Token-Estimate", strconv.Itoa(r.cache.estimate))
-	if status := r.LocalCacheStatus(); status != "" {
-		h.Set("X-New-API-Prompt-Cache", status)
-		h.Set("X-New-API-Local-Cache-Read-Tokens", strconv.Itoa(r.cache.read))
-		h.Set("X-New-API-Local-Cache-Write-Tokens", strconv.Itoa(r.cache.written))
 	}
 }
 
@@ -217,6 +206,15 @@ func mergeCachedInput(fields object, total int64) {
 // ClientUsage only adapts the validated wire response. The adaptor and
 // diagnostics keep the provider's actual cache breakdown for settlement.
 func (r *Response) ClientUsage(event string, data []byte) []byte {
+	// The client always sees the public canonical model ID, never the upstream
+	// spelling (Kiro's dotted names, Bedrock prefixes, channel mappings).
+	if r.publicModel != "" {
+		if event == "" {
+			data = RewriteResponseModel(data, r.publicModel)
+		} else if event == "message_start" {
+			data = RewriteMessageStartModel(event, data, r.publicModel)
+		}
+	}
 	if r.rules == nil || (event != "" && event != "message_start" && event != "message_delta") {
 		return data
 	}
@@ -277,19 +275,10 @@ func (r *Response) ClientUsage(event string, data []byte) []byte {
 			return data
 		}
 	} else {
-		n := int(usage.Get("input_tokens").Int())
-		if n <= 0 || usage.Get("iterations").Exists() || usage.Get("cache_creation").Exists() {
-			return data
-		}
-		if common.UnmarshalJsonStr(usage.Raw, &fields) != nil {
-			return data
-		}
-		read := min(n, p.read)
-		written := min(n-read, p.written)
-		fields["input_tokens"] = n - read - written
-		fields["cache_read_input_tokens"] = read
-		fields["cache_creation_input_tokens"] = written
-		fields["cache_source"] = "local_prefix_estimate"
+		// A cache-aware request whose upstream returned no cache counters gets
+		// no locally estimated cache numbers: never fabricate cache hits that
+		// the provider did not report.
+		return data
 	}
 	encoded, err := common.Marshal(fields)
 	if err != nil || usage.Index <= 0 || usage.Index+len(usage.Raw) > len(data) {

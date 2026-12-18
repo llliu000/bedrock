@@ -2,14 +2,28 @@ package model
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/setting/modelfingerprint"
 )
+
+// ChannelFilterError reports that candidate channels existed for the model
+// but every one of them was rejected by a request filter. Callers can tell
+// this apart from a model that has no channel at all.
+type ChannelFilterError struct {
+	Kind dto.ChannelFilterKind
+}
+
+func (e *ChannelFilterError) Error() string {
+	return "no channel satisfies filter " + string(e.Kind)
+}
 
 var filterEvalOrder = []dto.ChannelFilterKind{
 	dto.FilterRequestPath,
+	dto.FilterCapabilities,
 	dto.FilterTaskPluginEndpoint,
 	dto.FilterTaskPluginIdentity,
 	dto.FilterResponsesWebSocket,
@@ -100,6 +114,24 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		}
 		config := ch.GetOtherSettings().AdvancedCustom
 		return config != nil && config.SupportsPathForModel(filter.RequestPath, modelName)
+	case dto.FilterCapabilities:
+		if len(filter.RequiredCapabilities) == 0 {
+			return true
+		}
+		setting := ch.GetSetting()
+		// Channels that have not opted into the Bedrock Messages validation
+		// layer keep their legacy routing: capability requirements only decide
+		// between validated channels.
+		if !setting.BedrockClaudeValidation {
+			return true
+		}
+		// A validated channel without any pool or capability configuration is
+		// a legacy channel from before capability routing: leave it to the
+		// handler's local simulation instead of filtering it out.
+		if strings.TrimSpace(setting.Pool) == "" && len(setting.Capabilities) == 0 {
+			return true
+		}
+		return len(modelfingerprint.MissingCapabilities(setting.Pool, modelName, setting.Capabilities, filter.RequiredCapabilities)) == 0
 	case dto.FilterTaskPluginIdentity:
 		if filter.TaskPluginKey == "" {
 			return ch.Type != constant.ChannelTypeTaskPlugin || providerChannelServes(ch, filter.RequestPath, modelName)
