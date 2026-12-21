@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay/bedrock"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -50,6 +51,25 @@ func Distribute() func(c *gin.Context) {
 		if err != nil {
 			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
+		}
+		// A Claude Messages request that needs channel capabilities (prompt
+		// cache, thinking, 1M context, ...) only selects channels that declare
+		// or inherit them. Channels without the Bedrock validation layer keep
+		// their legacy routing.
+		var routingCapabilities []string
+		if requestPath == "/v1/messages" {
+			if storage, storageErr := common.GetBodyStorage(c); storageErr == nil {
+				if raw, readErr := storage.Bytes(); readErr == nil {
+					routingCapabilities = bedrock.RoutingCapabilities(bedrock.RequiredCapabilities(raw, c.Request.Header, modelRequest.Model))
+				}
+			}
+			if len(routingCapabilities) > 0 {
+				bedrock.SetRequiredCapabilities(c, routingCapabilities)
+				constraints.AddFilter(taskdto.ChannelFilter{
+					Kind:                 taskdto.FilterCapabilities,
+					RequiredCapabilities: routingCapabilities,
+				})
+			}
 		}
 		_, pinned, _ := constraints.ResolvedPin()
 		if !pinned {
@@ -118,6 +138,12 @@ func Distribute() func(c *gin.Context) {
 				})
 			}
 			if selectErr != nil {
+				if selectErr.FilterKind == taskdto.FilterCapabilities {
+					message := fmt.Sprintf("no channel supports the required capabilities for model %s: %s",
+						modelRequest.Model, strings.Join(routingCapabilities, ", "))
+					abortWithOpenAiMessage(c, http.StatusBadRequest, message)
+					return
+				}
 				if selectErr.FilterKind == taskdto.FilterTaskPluginIdentity {
 					logTaskPluginChannelDecision(c, selectErr.Channel, modelRequest.Model, "channel_rejected", "identity_mismatch")
 				}

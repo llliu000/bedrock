@@ -7835,6 +7835,20 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V 4",
-    "Zoom": "ズーム"
+    "Zoom": "ズーム",
+    "Upstream pool": "アップストリームプール",
+    "Maps canonical Claude model names to the upstream names of the selected pool. Leave unset to keep the channel model names unchanged.": "標準の Claude モデル名を選択したアップストリームプールのモデル名に対応付けます。未設定の場合はチャネルのモデル名を変更しません。",
+    "Bedrock channel capabilities": "Bedrock チャネルの機能",
+    "Native PDF": "ネイティブ PDF",
+    "Native tools": "ネイティブツール",
+    "Fine-grained tool streaming": "細粒度ツールストリーミング",
+    "Computer use": "コンピューター操作",
+    "Safeguards": "セーフガード",
+    "Thinking": "思考",
+    "5xx fallback": "5xx フォールバック",
+    "Checked enables the capability, unchecked disables it, and a mixed checkbox inherits the selected pool model matrix. Explicit values are stored as a JSON object; other capability keys are preserved.": "チェックで機能を有効、チェック解除で無効、中間状態では選択したプールのモデル機能マトリクスを継承します。明示値は JSON オブジェクトとして保存され、その他の機能キーは保持されます。",
+    "Allow cross-fingerprint model mapping": "異なるフィンガープリントへのモデルマッピングを許可",
+    "Allow model_mapping to target a different model fingerprint or a custom upstream model name. Off rejects mappings that change the model.": "model_mapping が別のモデルフィンガープリントやカスタムのアップストリームモデル名を指すことを許可します。オフの場合、モデルを変更するマッピングは拒否されます。",
+    "Reset to pool defaults": "プールの既定値にリセット"
   }
 }

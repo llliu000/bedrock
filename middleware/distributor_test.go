@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -409,7 +410,14 @@ func TestDistributeModelAvailability(t *testing.T) {
 						router.ServeHTTP(w, req)
 						require.Equal(t, tc.status, w.Code, w.Body.String())
 						if tc.status == http.StatusNotFound {
-							assert.Contains(t, w.Body.String(), `"code":"model_not_found"`)
+							if strings.HasPrefix(path, "/v1/messages") {
+								// Messages failures use the Bedrock error dialect.
+								assert.Equal(t, "ResourceNotFoundException", w.Header().Get("x-amzn-ErrorType"))
+								assert.NotEmpty(t, w.Header().Get("x-amzn-requestid"))
+								assert.Contains(t, w.Body.String(), `"type":"ResourceNotFoundException"`)
+							} else {
+								assert.Contains(t, w.Body.String(), `"code":"model_not_found"`)
+							}
 							assert.Contains(t, w.Body.String(), "Model "+tc.model+" is not configured for any group available to this request")
 						}
 					})
@@ -618,4 +626,225 @@ func TestSharedEndpointRebindsToBoundNewAPIExtension(t *testing.T) {
 	require.Nil(t, SetupContextForSelectedChannel(c, channel, "task-model"))
 	assert.Equal(t, "alpha", c.GetString("task_plugin_key"), "the first bound candidate executes regardless of the earlier pin")
 	assert.Equal(t, "alpha", c.MustGet(jsplugin.ContextKeyPinnedEndpoint).(jsplugin.PinnedEndpoint).Plugin.Meta.Key)
+}
+
+func TestClaudeMessagesAbortUsesBedrockErrorDialect(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		wantType  string
+		wantError bool
+	}{
+		{"token invalid", http.StatusUnauthorized, "UnrecognizedClientException", false},
+		{"model forbidden", http.StatusForbidden, "AccessDeniedException", false},
+		{"rate limited", http.StatusTooManyRequests, "ThrottlingException", false},
+		{"bad request", http.StatusBadRequest, "ValidationException", false},
+		{"channel unavailable", http.StatusServiceUnavailable, "ServiceUnavailableException", false},
+		{"other openai path", http.StatusUnauthorized, "new_api_error", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := "/v1/messages"
+			if tc.wantError {
+				path = "/v1/chat/completions"
+			}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, path, nil)
+			c.Set(common.RequestIdKey, "bedrock-req-1")
+			abortWithOpenAiMessage(c, tc.status, "denied")
+
+			assert.Equal(t, tc.status, w.Code)
+			if tc.wantError {
+				assert.Contains(t, w.Body.String(), `"error"`)
+				assert.Contains(t, w.Body.String(), `"new_api_error"`)
+				assert.Empty(t, w.Header().Get("x-amzn-ErrorType"))
+				return
+			}
+			assert.Equal(t, tc.wantType, w.Header().Get("x-amzn-ErrorType"))
+			assert.Equal(t, "bedrock-req-1", w.Header().Get("x-amzn-requestid"))
+			assert.Equal(t, w.Header().Get(common.RequestIdKey), w.Header().Get("x-amzn-requestid"))
+			var body struct {
+				Type  string `json:"type"`
+				Error struct {
+					Type    string `json:"type"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			require.NoError(t, common.Unmarshal(w.Body.Bytes(), &body))
+			assert.Equal(t, "error", body.Type)
+			assert.Equal(t, tc.wantType, body.Error.Type)
+			assert.Equal(t, "denied", body.Error.Message)
+		})
+	}
+}
+
+func TestDistributeFiltersChannelsByRequiredCapabilities(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	autoGroups := setting.AutoGroups2JsonString()
+	usableGroups := setting.UserUsableGroups2JSONString()
+	groupRatios := ratio_setting.GroupRatio2JSONString()
+	previousMemoryCache := common.MemoryCacheEnabled
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(autoGroups))
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(usableGroups))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(groupRatios))
+		common.MemoryCacheEnabled = previousMemoryCache
+	})
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["default"]`))
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
+
+	const modelName = "claude-sonnet-4-5-20250929"
+	const cacheBody = `{"model":"claude-sonnet-4-5-20250929","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]}]}`
+	const plainBody = `{"model":"claude-sonnet-4-5-20250929","max_tokens":1024,"messages":[{"role":"user","content":"hello"}]}`
+	const pdfBody = `{"model":"claude-sonnet-4-5-20250929","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]}]}`
+	const safeguardsBody = `{"model":"claude-sonnet-4-5-20250929","max_tokens":1024,"messages":[{"role":"user","content":"hello"}],"safeguards":[{"type":"dangerous_tool_use"}]}`
+	const kiroSetting = `{"bedrock_claude_validation":true,"pool":"kiro"}`
+
+	kiroChannel := func() *model.Channel {
+		return &model.Channel{Group: "default", Models: modelName, Status: common.ChannelStatusEnabled, Name: "kiro", Setting: common.GetPointer(kiroSetting)}
+	}
+
+	for _, tc := range []struct {
+		name          string
+		channels      []*model.Channel
+		body          string
+		beta          string
+		wantStatus    int
+		wantChannelID int
+		wantErrType   string
+	}{
+		{
+			name: "routes to the pool that satisfies prompt cache even at lower priority",
+			channels: []*model.Channel{
+				{Group: "default", Models: modelName, Status: common.ChannelStatusEnabled, Name: "ccmax", Setting: common.GetPointer(`{"bedrock_claude_validation":true,"pool":"ccmax","capabilities":{"prompt_cache":true}}`)},
+				{Group: "default", Models: modelName, Status: common.ChannelStatusEnabled, Name: "kiro", Priority: common.GetPointer(int64(10)), Setting: common.GetPointer(`{"bedrock_claude_validation":true,"pool":"kiro","capabilities":{"prompt_cache":false}}`)},
+			},
+			body:          cacheBody,
+			wantStatus:    http.StatusOK,
+			wantChannelID: 1,
+		},
+		{
+			name:          "kiro pool serves prompt cache requests",
+			channels:      []*model.Channel{kiroChannel()},
+			body:          cacheBody,
+			wantStatus:    http.StatusOK,
+			wantChannelID: 1,
+		},
+		{
+			name:        "rejects when only the incapable pool is configured",
+			channels:    []*model.Channel{kiroChannel()},
+			body:        safeguardsBody,
+			wantStatus:  http.StatusBadRequest,
+			wantErrType: "ValidationException",
+		},
+		{
+			name: "validated channel without pool or capabilities keeps legacy routing",
+			channels: []*model.Channel{
+				{Group: "default", Models: modelName, Status: common.ChannelStatusEnabled, Name: "legacy-validated", Setting: common.GetPointer(`{"bedrock_claude_validation":true}`)},
+			},
+			body:          cacheBody,
+			wantStatus:    http.StatusOK,
+			wantChannelID: 1,
+		},
+		{
+			name:          "kiro passes fine-grained tool streaming to the local handler",
+			channels:      []*model.Channel{kiroChannel()},
+			body:          plainBody,
+			beta:          "fine-grained-tool-streaming-2025-05-14",
+			wantStatus:    http.StatusOK,
+			wantChannelID: 1,
+		},
+		{
+			name:          "kiro passes PDF requests to the local extractor",
+			channels:      []*model.Channel{kiroChannel()},
+			body:          pdfBody,
+			wantStatus:    http.StatusOK,
+			wantChannelID: 1,
+		},
+		{
+			name:          "plain request may still use the kiro pool",
+			channels:      []*model.Channel{kiroChannel()},
+			body:          plainBody,
+			wantStatus:    http.StatusOK,
+			wantChannelID: 1,
+		},
+		{
+			name: "channels outside the validation layer keep legacy routing",
+			channels: []*model.Channel{
+				{Group: "default", Models: modelName, Status: common.ChannelStatusEnabled, Name: "legacy", Setting: common.GetPointer(`{}`)},
+			},
+			body:          cacheBody,
+			wantStatus:    http.StatusOK,
+			wantChannelID: 1,
+		},
+		{
+			name: "model without any channel keeps the 404 semantics",
+			channels: []*model.Channel{
+				{Group: "default", Models: "claude-other-model", Status: common.ChannelStatusEnabled, Name: "other", Setting: common.GetPointer(kiroSetting)},
+			},
+			body:        cacheBody,
+			wantStatus:  http.StatusNotFound,
+			wantErrType: "ResourceNotFoundException",
+		},
+		{
+			name: "disabled channel keeps the 503 semantics",
+			channels: []*model.Channel{
+				{Group: "default", Models: modelName, Status: common.ChannelStatusManuallyDisabled, Name: "disabled", Setting: common.GetPointer(kiroSetting)},
+			},
+			body:        cacheBody,
+			wantStatus:  http.StatusServiceUnavailable,
+			wantErrType: "ServiceUnavailableException",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service.ClearChannelAffinityCacheAll()
+			db := setupChannelRoutingTestDB(t, "sqlite")
+			for _, channel := range tc.channels {
+				channel.Id = 0
+				channel.Type = constant.ChannelTypeAnthropic
+				channel.Key = "routing-test"
+				require.NoError(t, db.Create(channel).Error)
+				require.NoError(t, channel.AddAbilities(db))
+			}
+			common.MemoryCacheEnabled = true
+			model.InitChannelCache()
+
+			router := gin.New()
+			router.POST("/v1/messages", func(c *gin.Context) {
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+			}, Distribute(), func(c *gin.Context) {
+				c.JSON(http.StatusOK, gin.H{"channel_id": c.GetInt("channel_id")})
+			})
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept-Language", "en")
+			if tc.beta != "" {
+				req.Header.Set("anthropic-beta", tc.beta)
+			}
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			require.Equal(t, tc.wantStatus, w.Code, w.Body.String())
+			if tc.wantStatus == http.StatusOK {
+				assert.Contains(t, w.Body.String(), fmt.Sprintf(`"channel_id":%d`, tc.wantChannelID))
+				return
+			}
+			assert.Equal(t, tc.wantErrType, w.Header().Get("x-amzn-ErrorType"))
+			assert.NotEmpty(t, w.Header().Get("x-amzn-requestid"))
+			var body struct {
+				Type  string `json:"type"`
+				Error struct {
+					Type string `json:"type"`
+				} `json:"error"`
+			}
+			require.NoError(t, common.Unmarshal(w.Body.Bytes(), &body))
+			assert.Equal(t, "error", body.Type)
+			assert.Equal(t, tc.wantErrType, body.Error.Type)
+			if tc.wantStatus == http.StatusBadRequest {
+				assert.Contains(t, w.Body.String(), "safeguards")
+			}
+		})
+	}
 }

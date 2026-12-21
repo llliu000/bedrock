@@ -97,3 +97,35 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 		assert.NotContains(t, userOther, key)
 	}
 }
+
+func TestApplyRelayErrorProfileMapsPreHandlerErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name   string
+		status int
+		code   types.ErrorCode
+		want   string
+	}{
+		{"unauthorized", http.StatusUnauthorized, types.ErrorCodeAccessDenied, "UnrecognizedClientException"},
+		{"rate limited", http.StatusTooManyRequests, types.ErrorCodeAccessDenied, "ThrottlingException"},
+		{"no channel", http.StatusServiceUnavailable, types.ErrorCodeChannelNoAvailableKey, "ServiceUnavailableException"},
+		{"model error", http.StatusBadRequest, types.ErrorCodeInvalidRequest, "ValidationException"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Set(common.RequestIdKey, "req-1")
+			apiErr := types.NewErrorWithStatusCode(errors.New("pre-relay failure"), tc.code, tc.status)
+			mapped := applyRelayErrorProfile(c, types.RelayFormatClaude, apiErr)
+			require.NotNil(t, mapped)
+			assert.Equal(t, tc.want, mapped.ToClaudeError().Type)
+			assert.Equal(t, tc.want, recorder.Header().Get("x-amzn-ErrorType"))
+			assert.Equal(t, "req-1", recorder.Header().Get("x-amzn-requestid"))
+			assert.Equal(t, "req-1", recorder.Header().Get(common.RequestIdKey))
+
+			// Non-Claude formats stay untouched.
+			other := applyRelayErrorProfile(c, types.RelayFormatOpenAI, apiErr)
+			assert.Same(t, apiErr, other)
+		})
+	}
+}

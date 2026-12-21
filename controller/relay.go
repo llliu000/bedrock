@@ -19,6 +19,7 @@ import (
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
+	"github.com/QuantumNous/new-api/relay/bedrock"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -31,6 +32,16 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
+
+// applyRelayErrorProfile maps an error into the Bedrock error dialect for
+// Claude-format responses. Errors raised before the Claude handler
+// (authentication, rate limiting, channel selection) take this path too.
+func applyRelayErrorProfile(c *gin.Context, relayFormat types.RelayFormat, apiErr *types.NewAPIError) *types.NewAPIError {
+	if apiErr == nil || relayFormat != types.RelayFormatClaude {
+		return apiErr
+	}
+	return bedrock.ApplyErrorProfile(c, apiErr)
+}
 
 func relayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
 	var err *types.NewAPIError
@@ -104,6 +115,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			// Middleware, distributor and pre-relay errors never pass through
+			// ClaudeHelper; normalize them here too so every Claude response
+			// uses the Bedrock error dialect and headers.
+			newAPIError = applyRelayErrorProfile(c, relayFormat, newAPIError)
 			upstreamURLs := common.UpstreamAddresses(c)
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
@@ -325,6 +340,11 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	}
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
 	if err != nil {
+		var filterErr *model.ChannelFilterError
+		if errors.As(err, &filterErr) && filterErr.Kind == taskdto.FilterCapabilities {
+			capabilities := bedrock.RequiredCapabilitiesFromContext(c)
+			return nil, bedrock.NewValidationError(c, fmt.Errorf("no channel supports the required capabilities: %s", strings.Join(capabilities, ", ")))
+		}
 		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryGetChannelFailed, map[string]any{"Group": selectGroup, "Model": info.OriginModelName, "Error": err.Error()})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 	if channel == nil {

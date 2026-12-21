@@ -4,9 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -25,16 +23,16 @@ import (
 )
 
 func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
+	// Every error leaving this handler uses the Bedrock error dialect on the
+	// Anthropic envelope (error.type + x-amzn-ErrorType). Mapping at the exit
+	// keeps all validation, conversion and upstream error paths consistent.
+	defer func() {
+		if newAPIError != nil {
+			newAPIError = bedrock.ApplyErrorProfile(c, newAPIError)
+		}
+	}()
 
 	info.InitChannelMeta(c)
-	c.Header("X-New-API-Bedrock-Mode", "")
-	c.Header("X-New-API-Bedrock-Compatibility", "")
-	c.Header("X-New-API-Prompt-Cache", "")
-	c.Header("X-New-API-Input-Token-Estimate", "")
-	c.Header("X-New-API-Local-Cache-Read-Tokens", "")
-	c.Header("X-New-API-Local-Cache-Write-Tokens", "")
-	c.Header("X-New-API-Upstream-Format", "")
-	c.Header("X-New-API-Upstream-Headers-Ms", "")
 
 	claudeReq, ok := info.Request.(*dto.ClaudeRequest)
 
@@ -61,7 +59,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	err = helper.ModelMappedHelper(c, info, request)
 	if err != nil {
-		return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
+		return bedrock.NewValidationError(c, err)
 	}
 	if err := helper.ApplyReasoningModelSuffix(c, info, request); err != nil {
 		return newConvertRequestFailedError(c, info, err)
@@ -102,32 +100,71 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		return sendClaudeRequest(c, info, adaptor, request, false, false)
 	}
 	check := bedrock.Begin(c, info.UpstreamModelName, info.IsStream)
+	check.SetPublicModel(info.OriginModelName)
+	check.SetPool(info.ChannelSetting.Pool)
 	defer bedrock.End(c)
 	if info.IsStream && check.ShouldHoldToolStart() && !info.DisablePing {
 		info.DisablePing = true
 		defer func() { info.DisablePing = false }()
 	}
 	check.Observe(info.UserId, info.ChannelId, info.StartTime)
-	c.Header("X-New-API-Bedrock-Compatibility", "local")
-	c.Writer.Header().Add("Access-Control-Expose-Headers", "X-New-API-Bedrock-Compatibility, X-New-API-Bedrock-Mode, X-New-API-Upstream-Format, X-New-API-Upstream-Headers-Ms, X-New-API-First-Event-Ms, X-New-API-Received-Input-Tokens, X-New-API-Input-Token-Estimate, X-New-API-Prompt-Cache, X-New-API-Local-Cache-Read-Tokens, X-New-API-Local-Cache-Write-Tokens")
-	nativeMessages := info.ChannelType == constant.ChannelTypeAnthropic ||
+	// Channel capabilities are explicit opt-ins. Anything the channel has not
+	// declared is unsupported (native PDF, native tools, fine-grained tool
+	// streaming, computer use, safeguards) and is either simulated locally or
+	// rejected with a Bedrock validation error.
+	// An explicit channel capability wins; otherwise the upstream pool's
+	// capability matrix (plus the model fingerprint) decides. The fallback
+	// capability below stays an explicit opt-in.
+	nativePDF := bedrock.ChannelCapability(info.ChannelSetting, info.UpstreamModelName, bedrock.CapabilityNativePDF)
+	nativeTools := bedrock.ChannelCapability(info.ChannelSetting, info.UpstreamModelName, bedrock.CapabilityNativeTools)
+	fineToolStreaming := bedrock.ChannelCapability(info.ChannelSetting, info.UpstreamModelName, bedrock.CapabilityFineGrainedToolStreaming)
+	computerUse := bedrock.ChannelCapability(info.ChannelSetting, info.UpstreamModelName, bedrock.CapabilityComputerUse)
+	safeguards := bedrock.ChannelCapability(info.ChannelSetting, info.UpstreamModelName, bedrock.CapabilitySafeguards)
+	promptCache := bedrock.ChannelCapability(info.ChannelSetting, info.UpstreamModelName, bedrock.CapabilityPromptCache)
+	thinking := bedrock.ChannelCapability(info.ChannelSetting, info.UpstreamModelName, bedrock.CapabilityThinking)
+	canUseNative := true
+	if check.HasPDF() && !nativePDF {
+		canUseNative = false
+	}
+	if check.FineToolStreaming() && !fineToolStreaming {
+		canUseNative = false
+	}
+	if check.SafeguardsRequested() && !safeguards {
+		canUseNative = false
+	}
+	if check.ComputerTools() && !computerUse {
+		canUseNative = false
+	}
+	if check.HasCacheControl() && !promptCache {
+		// Local conversion drops cache_control checkpoints. Without the
+		// prompt_cache capability the request takes that path instead of
+		// pretending the upstream will honor cache breakpoints.
+		canUseNative = false
+	}
+	if check.HasThinking() && !thinking {
+		// Local conversion applies the compatibility thinking presentation;
+		// a channel that has not declared thinking does not get native
+		// thinking parameters.
+		canUseNative = false
+	}
+	nativeMessages := canUseNative && (info.ChannelType == constant.ChannelTypeAnthropic ||
 		(info.ChannelType == constant.ChannelTypeAws && (check.HasPDF() || check.FineToolStreaming() || check.ThinkingOff() || check.SafeguardsRequested())) ||
-		(info.ChannelType == constant.ChannelTypeVertexAi && check.HasPDF() && !check.SafeguardsRequested())
+		(info.ChannelType == constant.ChannelTypeVertexAi && check.HasPDF() && !check.SafeguardsRequested()))
 	if nativeMessages && check.CanRelayMessages(request) {
 		if err := check.CachePrefixes(); err != nil {
 			return newConvertRequestFailedError(c, info, err)
 		}
-		check.InputHeaders(c.Writer.Header())
 		// Preserve the original for a possible retry. Adaptors can
 		// mutate both the DTO and the upstream streaming preference.
 		native, err := common.DeepCopy(request)
 		if err != nil {
 			return newConvertRequestFailedError(c, info, err)
 		}
-		if err := check.ApplyToolStreaming(native); err != nil {
-			return newConvertRequestFailedError(c, info, err)
+		if fineToolStreaming {
+			if err := check.ApplyToolStreaming(native); err != nil {
+				return newConvertRequestFailedError(c, info, err)
+			}
 		}
-		c.Header("X-New-API-Bedrock-Mode", "native")
 		if fallback, apiErr := tryClaudeMessages(c, info, adaptor, native, true); !fallback {
 			return apiErr
 		}
@@ -136,7 +173,6 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			return retryClaudeToolRequest(c, info, adaptor, request, check)
 		}
 	}
-	c.Header("X-New-API-Bedrock-Mode", "local")
 	if err := check.Prepare(request, info.GetEstimatePromptTokens(), requestplugin.PDFTextPages); err != nil {
 		return types.WithClaudeError(types.ClaudeError{Type: "invalid_request_error", Message: err.Error()}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 	}
@@ -150,13 +186,15 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	defer func() {
 		c.Request.Header, info.IsStream, info.IsClaudeBetaQuery = headers, stream, beta
 	}()
-	check.InputHeaders(c.Writer.Header())
 	typedChannel := info.ChannelType == constant.ChannelTypeAnthropic
 	switch info.ChannelType {
 	case constant.ChannelTypeAws, constant.ChannelTypeOpenAI, constant.ChannelTypeVertexAi:
 		typedChannel = check.FineToolStreaming() || check.ComputerTools()
 	}
-	if typedChannel && !check.MissingRequiredTool() {
+	if typedChannel && nativeTools &&
+		(!check.ComputerTools() || computerUse) &&
+		(!check.FineToolStreaming() || fineToolStreaming) &&
+		!check.MissingRequiredTool() {
 		if typed := check.ClientTools(request); typed != nil {
 			if fallback, apiErr := tryClaudeMessages(c, info, adaptor, typed, false); !fallback {
 				return apiErr
@@ -191,11 +229,28 @@ func tryClaudeMessages(c *gin.Context, info *relaycommon.RelayInfo, adaptor chan
 	if apiErr == nil || c.Writer.Written() || c.Request.Context().Err() != nil {
 		return false, apiErr
 	}
-	if check.EmptyGuardedTurn() || check.MissingRequiredTool() || apiErr.StatusCode == http.StatusBadRequest && check.ExtensionRejected(apiErr.Error()) {
+	if check.EmptyGuardedTurn() || check.MissingRequiredTool() ||
+		apiErr.StatusCode == http.StatusBadRequest && check.ExtensionRejected(apiErr.Error()) ||
+		info.ChannelSetting.Capability(bedrock.CapabilityServerFallback) && isServerFailureBeforeOutput(apiErr) {
 		info.IsStream, info.UpstreamModelName = stream, model
 		return true, nil
 	}
 	return false, apiErr
+}
+
+// isServerFailureBeforeOutput reports whether a failed attempt can be retried
+// through local simulation: nothing has been written to the client and the
+// failure happened while talking to the upstream over HTTP (a non-200
+// response or a connection failure). Errors that arrive after a 200 response
+// (body/SSE parse failures, response validation, Claude stream error
+// envelopes) already consumed upstream work and must not trigger a second
+// prompt. The caller additionally requires the channel's fallback_on_5xx
+// capability, which defaults to false.
+func isServerFailureBeforeOutput(apiErr *types.NewAPIError) bool {
+	if apiErr == nil || apiErr.StatusCode < 500 || apiErr.StatusCode > 599 {
+		return false
+	}
+	return apiErr.GetErrorType() == types.ErrorTypeOpenAIError
 }
 
 func sendClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, request *dto.ClaudeRequest, validate, native bool) (newAPIError *types.NewAPIError) {
@@ -275,19 +330,6 @@ func sendClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor chan
 
 	if resp != nil {
 		httpResp = resp.(*http.Response)
-		if validate {
-			if !info.StartTime.IsZero() {
-				c.Header("X-New-API-Upstream-Headers-Ms", strconv.FormatInt(time.Since(info.StartTime).Milliseconds(), 10))
-			}
-			switch {
-			case strings.HasPrefix(httpResp.Header.Get("Content-Type"), "text/event-stream"):
-				c.Header("X-New-API-Upstream-Format", "sse")
-			case strings.HasPrefix(httpResp.Header.Get("Content-Type"), "application/json"):
-				c.Header("X-New-API-Upstream-Format", "json")
-			default:
-				c.Header("X-New-API-Upstream-Format", "other")
-			}
-		}
 		if httpResp.StatusCode != http.StatusOK {
 			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
 			service.ResetStatusCode(newAPIError, statusCodeMappingStr)

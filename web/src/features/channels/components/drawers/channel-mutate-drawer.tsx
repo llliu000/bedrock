@@ -212,6 +212,7 @@ import {
   nextTaskPluginBaseUrl,
 } from '../../lib/task-plugin-base-url'
 import type { Channel } from '../../types'
+import { BedrockChannelSettingsFields } from '../bedrock-channel-settings'
 import { ChannelPluginExtensions } from '../channel-plugin-extensions'
 import { ChannelQuickOptions } from '../channel-quick-options'
 import { ChannelTypeLogo } from '../channel-type-badge'
@@ -346,6 +347,10 @@ const SENSITIVE_FORM_FIELDS = [
   'no_charge_empty_failure',
   'pass_through_body_enabled',
   'bedrock_claude_validation',
+  'allow_cross_fingerprint_mapping',
+  'bedrock_profile',
+  'pool',
+  'capabilities',
   'responses_websocket_enabled',
   'system_prompt',
   'system_prompt_override',
@@ -5068,6 +5073,10 @@ export function ChannelMutateDrawer({
                       disabled={sensitiveLocked || isSubmitting}
                     />
                   )}
+                />
+                <BedrockChannelSettingsFields
+                  control={form.control}
+                  disabled={sensitiveLocked || isSubmitting}
                 />
                 {passthroughFields}
                 {systemPromptFields}

@@ -3,12 +3,11 @@ package bedrock
 import (
 	"crypto/sha256"
 	"fmt"
-	"net/http"
-	"strconv"
 	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/samber/hot"
 )
 
@@ -22,6 +21,7 @@ type observations struct {
 	start                 time.Time
 	firstEvent, firstText time.Time
 	input, read, written  int64
+	output                int64
 	fragments             int
 	report                map[string]any
 }
@@ -80,8 +80,30 @@ func (r *Response) record() {
 		"duration_ms":                 time.Since(r.start).Milliseconds(),
 		"tool_input_fragments":        r.fragments,
 	}
+	baseline := BaselineFor(r.model)
+	report["token_baseline"] = map[string]any{
+		"tokenizer_family":          baseline.TokenizerFamily,
+		"context_window":            baseline.ContextWindow,
+		"max_output_tokens":         baseline.MaxOutputTokens,
+		"cache_read_multiplier":     baseline.CacheRead,
+		"cache_write_5m_multiplier": baseline.CacheWrite5m,
+		"cache_write_1h_multiplier": baseline.CacheWrite1h,
+	}
+	report["normalized_usage"] = NormalizeUsage(&dto.Usage{
+		PromptTokens:     int(r.input),
+		CompletionTokens: int(r.output),
+		UsageSemantic:    "anthropic",
+		PromptTokensDetails: dto.InputTokenDetails{
+			CachedTokens:         int(r.read),
+			CachedCreationTokens: int(r.written),
+		},
+	})
 	if r.cache != nil {
 		report["original_input_token_estimate"] = r.cache.estimate
+		if r.pool != "" && r.cache.rawEstimate > 0 && total > 0 {
+			RecordCalibration(r.pool, r.model, int64(r.cache.rawEstimate), total)
+			report["estimate_calibration_factor"] = CalibrationFactor(r.pool, r.model)
+		}
 	}
 	if status := r.LocalCacheStatus(); status != "" {
 		report["local_cache_status"] = status
@@ -116,17 +138,3 @@ func (r *Response) record() {
 }
 
 func (r *Response) Diagnostics() map[string]any { return r.report }
-
-// These measurements precede client-side cache splitting. The first
-// event can arrive before text and before the final usage is known.
-func (r *Response) MessageHeaders(h http.Header) {
-	if r.rules != nil && r.rules.breakpoints == 0 && r.read+r.written > 0 {
-		h.Set("X-New-API-Prompt-Cache", "upstream-only")
-	}
-	if !r.start.IsZero() && !r.firstEvent.IsZero() {
-		h.Set("X-New-API-First-Event-Ms", strconv.FormatInt(r.firstEvent.Sub(r.start).Milliseconds(), 10))
-	}
-	if r.local == nil || !r.local.summary {
-		h.Set("X-New-API-Received-Input-Tokens", strconv.FormatInt(r.input, 10))
-	}
-}

@@ -319,21 +319,21 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 	textRequest = &dto.ClaudeRequest{}
 	err = common.UnmarshalBodyReusableNoCopy(c, textRequest)
 	if err != nil {
-		return nil, err
+		return nil, bedrock.NewValidationError(c, err)
 	}
 	if textRequest.Messages == nil || len(textRequest.Messages) == 0 {
-		return nil, errors.New("field messages is required")
+		return nil, bedrock.NewValidationError(c, errors.New("field messages is required"))
 	}
 	if textRequest.Model == "" {
-		return nil, errors.New("field model is required")
+		return nil, bedrock.NewValidationError(c, errors.New("field model is required"))
 	}
 	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxTokensToSample) {
-		return nil, errors.New("max_tokens is invalid")
+		return nil, bedrock.NewValidationError(c, errors.New("max_tokens is invalid"))
 	}
 	settings, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
 	if settings.BedrockClaudeValidation && c.Request.URL.Path == "/v1/messages" {
 		if err := bedrock.ValidateRequest(c, textRequest, requestplugin.PDFPages); err != nil {
-			return nil, types.WithClaudeError(types.ClaudeError{Type: "invalid_request_error", Message: err.Error()}, 400, types.ErrOptionWithSkipRetry())
+			return nil, bedrock.NewValidationError(c, err)
 		}
 	}
 
